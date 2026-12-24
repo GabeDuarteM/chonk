@@ -19,7 +19,7 @@ check:
 	blood lint
 
 test:
-	blood test
+	blood test src
 
 e2e: build
-	node --test e2e/*.test.ts
+	blood test --timeout 120 e2e

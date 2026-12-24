@@ -114,6 +114,16 @@ test "the dashboard fits a small window, and says so when it can't" {
     assert screen_text(busy(), PLENTY_OF_COLS, 18).contains("0 of 8 running    0 waiting")
 }
 
+test "the dashboard draws in a window of any size" {
+    let d = busy()
+    verify.property(name: "window size", trials: 200) { mut t =>
+        let (width, height) = (t.uint_span(1, 300), t.uint_span(1, 100))
+        let text = screen_text(d, width, height)
+        t.show("size", "$width by $height")
+        width < 80 || height < 18 || (text.contains("cpu") && text.contains("50%"))
+    }
+}
+
 test "queues that don't fit in a short window are counted" {
     let d = busy()
     let text = screen_text(d, 100, 24)

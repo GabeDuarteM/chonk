@@ -1,0 +1,45 @@
+namespace chonk
+
+fn ask_as(version: str) -> str {
+    std.json.encode(Envelope { version: version.clone(), request: .Status { job: .None } })
+}
+
+test "the daemon makes room for a newer version, but not for an older one" {
+    provide { Real } {
+        let box = Sandbox.new()?
+        let _ = box.chonk(["status"])?
+        let daemon = box.daemon()
+        assert exchange(box.home, ask_as("0.0.1"), 5 * SECOND_NS)? is .Some(.Refused { why }) && why.contains("is already running")
+        assert is_alive(daemon)
+        assert exchange(box.home, ask_as("999.0.0"), 5 * SECOND_NS)? is .Some(.Outdated)
+        until("the daemon stopped") { => !is_alive(daemon) }
+    }
+}
+
+test "an open `chonk run` keeps following its job when a newer daemon takes over" {
+    provide { Real } {
+        let box = Sandbox.new()?
+        let _ = box.chonk(["pause"])?
+        let run = box.start(["--", "echo", "ran"])?
+        until("it waits") { => box.is_waiting(run.job) }
+        Machine.send(box.daemon(), SIGKILL)
+
+        let socket = box.home.file("socket")
+        std.sys.Fs.remove(socket)?
+        {
+            let newer = std.sys.Unix.listen_with_mode(socket, 64, 384)?
+            defer std.sys.Net.close_quiet(move newer)
+            for _ in 0..2 {
+                let caller = std.sys.Unix.accept(newer)?
+                defer std.sys.Net.close_quiet(move caller)
+                let _ = receive_line(caller, SECOND_NS)?
+                send_line(caller, std.json.encode(Response.Refused { why: "too old" }), SECOND_NS)?
+            }
+            assert is_alive(run.pid)
+        }
+
+        let _ = box.chonk(["resume"])?
+        assert run.wait() == 0
+        assert box.read(run.out) == "ran\n"
+    }
+}

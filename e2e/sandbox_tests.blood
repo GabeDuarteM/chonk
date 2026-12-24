@@ -1,0 +1,211 @@
+/// These tests run the program in `build/chonk`. Each one gets its own folders, its own daemon and a fake cgroup to read
+/// the memory from, so they can run at the same time, also next to your own jobs.
+namespace chonk
+
+const GB: u64 = 1073741824
+const SECOND_NS: u64 = 1000000000
+
+bundle Real = { std.sys.Host, LinuxMachine, LinuxSys, std.os.Libc }
+
+/// Waits for the test to be over, however it ends, and then stops and removes everything it started. A failed `assert`
+/// ends a test on the spot, so the test can't do that itself.
+const CLEANER: str = r#"
+while kill -0 "$1"; do sleep 0.1; done
+for round in 1 2 3; do
+  kill -9 $(grep -lszxF "XDG_STATE_HOME=$2/state" /proc/[0-9]*/environ | cut -d/ -f3)
+  sleep 0.1
+done
+chmod -R u+w "$2"
+rm -rf "$2"
+"#
+
+struct Sandbox { root: str, home: Home, program: str, env: Vec<str> }
+
+/// A `chonk run` in the background. `out` and `err` are the files with what it says.
+struct Run { pid: u32, job: u64, out: str, err: str }
+
+fn Sandbox.new() -> Sandbox
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.test.Asserts } fails { std.sys.IoError }
+{
+    let program = std.path.resolve("build/chonk")?
+    if !std.sys.Fs.exists(program)? { std.test.fail_msg("there's no build/chonk to test, so run these with: make e2e") }
+    // Folders inside a TMPDIR can have too long a name for a socket.
+    let root = std.r#test.TempDir.new_in("/tmp", "chonk")?.keep()
+    let _ = spawn_apart(std.sys.argv_command(["sh", "-c", CLEANER, "sh", "${std.sys.Process.pid()}", root.clone()]), .Null)?
+    let ours = ["CHONK_JOB=", "XDG_STATE_HOME=", "XDG_CONFIG_HOME="]
+    let env = [e.clone() for e in environment() if !ours.any({ name => e.starts_with(name) })]
+    env.push("XDG_STATE_HOME=$root/state")
+    env.push("XDG_CONFIG_HOME=$root/config")
+    let box = Sandbox {
+        root: root.clone(), home: Home { root: "$root/state/chonk" }, program, env,
+    }
+    std.sys.Fs.make_dir_all(box.file("memory"))?
+    std.sys.Fs.make_dir_all(box.file("config/chonk"))?
+    box.write("memory/memory.max", "${10 * GB}\n")?
+    box.write("memory/memory.stat", "active_file 0\ninactive_file 0\nslab_reclaimable 0\n")?
+    box.set_memory(20)?
+    box.set_rules([])?
+    box
+}
+
+fn Sandbox.file(box: Sandbox, name: str) -> str { "${box.root}/$name" }
+
+fn Sandbox.write(box: Sandbox, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(box.file(name), text)?
+}
+
+fn Sandbox.read(box: Sandbox, name: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(box.file(name)) ?? "" }
+
+fn Sandbox.set_memory(box: Sandbox, percent: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    box.write("memory/memory.current", "${10 * GB / 100 * percent}\n")?
+}
+
+/// Leaves no room for new jobs, and waits until chonk knows.
+fn Sandbox.fill_memory(box: Sandbox)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError }
+{
+    box.set_memory(88)?
+    until("chonk sees that memory is full") { => (try box.status()) is .Ok(now) && now.memory.percent() > 86 }
+}
+
+/// Quick rules for the tests, plus `changes`, which holds keys and their values in TOML.
+fn Sandbox.set_rules(box: Sandbox, changes: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rules: Map<str, str> = Map.new()
+    rules.insert("memory.cgroup", "'${box.file("memory")}'")
+    rules.insert("memory.reap_after", "'1500ms'")
+    rules.insert("memory.critical_after", "'1s'")
+    rules.insert("memory.settle", "'1s'")
+    // The machine running the tests may be busy with something else.
+    rules.insert("cpu.hold_above", "100")
+    rules.insert("reap.grace", "'1s'")
+    rules.insert("reap.backoff", "'500ms'")
+    rules.insert("start.warmup", "'1s'")
+    for (key, value) in changes { rules.insert(key.clone(), value.clone()) }
+    let text = ""
+    for (key, value) in rules.entries() { text.push("$key = $value\n") }
+    box.write("config/chonk/config.toml", text)?
+}
+
+fn Sandbox.command(box: Sandbox, args: Vec<str>) -> std.sys.Command {
+    let line: Vec<str> = [box.program.clone()]
+    line.append_cloned(args)
+    let command = std.sys.argv_command(line)
+    command.env = .Some(box.env.clone())
+    command.stdout = .Capture
+    command
+}
+
+fn Sandbox.chonk(box: Sandbox, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Process.run_status(box.command(args))?
+}
+
+/// The exit code, as a shell would say it.
+fn code(result: std.sys.Output) -> u8 { End.of(result.status).exit_code() }
+
+fn Sandbox.status(box: Sandbox) -> Overview needs { std.sys.Process } fails { std.sys.IoError } {
+    let text = box.chonk(["status", "--json"])?.stdout
+    std.json.decode<Overview>(text) catch { std.json.Bad { .. } => fail std.sys.IoError { kind: .Invalid, path: text } }
+}
+
+fn Sandbox.line(box: Sandbox, job: u64) -> Option<Line> needs { std.sys.Process } fails { std.sys.IoError } {
+    box.status()?.jobs.find { l => l.order.id == job }
+}
+
+fn Sandbox.progress(box: Sandbox, job: u64) -> Option<Progress> needs { std.sys.Fs } {
+    load_progress(box.home.job(job))
+}
+
+fn Sandbox.is_waiting(box: Sandbox, job: u64) -> bool needs { std.sys.Fs } {
+    box.progress(job) is .Some(Progress { phase: .Waiting, .. })
+}
+
+fn Sandbox.is_running(box: Sandbox, job: u64) -> bool needs { std.sys.Fs } {
+    box.progress(job) is .Some(Progress { phase: .Running { .. }, .. })
+}
+
+fn Sandbox.reaps(box: Sandbox, job: u64) -> u64 needs { std.sys.Fs } {
+    if box.progress(job) is .Some(p) { p.reaps } else { 0 }
+}
+
+fn Sandbox.daemon(box: Sandbox) -> u32 needs { std.sys.Fs } { pid_in(box.read("state/chonk/lock")) }
+
+fn pid_in(text: str) -> u32 { (std.num.parse_u64(text.trim()) ?? 0).to_u32() }
+
+fn is_alive(pid: u32) -> bool needs { Machine } { Machine.birth(pid).is_some() }
+
+fn Sandbox.kill_keeper(box: Sandbox, job: u64) needs { Machine, std.sys.Fs, std.test.Asserts } {
+    let .Some(p) = box.progress(job) else { return std.test.fail_msg("job $job has no keeper") }
+    Machine.send(p.keeper.pid, SIGKILL)
+}
+
+/// Keeps chonk from saving how a job is doing, like a full disk does.
+fn Sandbox.set_writable(box: Sandbox, job: u64, on: bool) needs { std.sys.Process } fails { std.sys.IoError } {
+    let mode = if on { "700" } else { "500" }
+    let _ = std.sys.Process.run_status(std.sys.argv_command(["chmod", mode, box.home.job(job)]))?
+}
+
+/// Says "started", waits until the file `name` is there, says "ended" and exits with `code`.
+fn Sandbox.until_file(box: Sandbox, name: str, code: u8) -> Vec<str> {
+    ["--", "sh", "-c", "echo started; until [ -e ${box.file(name)} ]; do sleep 0.05; done; echo ended; exit $code"]
+}
+
+/// Starts `chonk run` without waiting for an answer from the daemon.
+fn Sandbox.launch(box: Sandbox, dir: str, args: Vec<str>) -> Run
+    needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError }
+{
+    let name = "caller-${std.sys.Clock.now()}"
+    let line: Vec<str> = ["run"]
+    line.append_cloned(args)
+    let command = box.command(line)
+    command.cwd = dir.clone()
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .File { path: box.file("$name.out"), append: true },
+        stderr: .File { path: box.file("$name.err"), append: true },
+        own_group: true, reset_sigpipe: true,
+    })?
+    Run { pid: detach(move child)?, job: 0, out: "$name.out", err: "$name.err" }
+}
+
+fn Sandbox.start_in(box: Sandbox, dir: str, args: Vec<str>) -> Run
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError }
+{
+    let run = box.launch(dir, args)?
+    until("the job has an id") { => box.read(run.err).contains("this is job ") }
+    run.job = std.num.parse_u64(box.read(run.err).split("this is job ")[1].split(".")[0]) ?? 0
+    run
+}
+
+fn Sandbox.start(box: Sandbox, args: Vec<str>) -> Run
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError }
+{
+    box.start_in(".", args)?
+}
+
+fn Sandbox.start_running(box: Sandbox, args: Vec<str>) -> Run
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError }
+{
+    let run = box.start(args)?
+    until("job ${run.job} runs") { => box.is_running(run.job) }
+    run
+}
+
+fn Sandbox.until_saved(box: Sandbox, run: Run) needs { std.sys.Fs, std.sys.Clock, std.test.Asserts } {
+    until("it started") { => box.read(run.out).ends_with("\n") }
+    until("its process is saved") { => box.progress(run.job) is .Some(Progress { main: .Some(_), .. }) }
+}
+
+fn Run.wait(run: Run) -> u8 needs { std.sys.Clock, LinuxSys, std.test.Asserts } {
+    let status = std.sys.SpawnStatus { value: 0 }
+    until("job ${run.job} ended") { => LinuxSys.waitpid(run.pid.to_i32(), mut status, std.sys.WNOHANG) > 0 }
+    End.of(std.sys.wait_exit(status.value)).exit_code()
+}
+
+fn nap(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+fn until(what: str, done: () -> bool) needs { std.sys.Clock, std.test.Asserts } {
+    let deadline = std.sys.Clock.now() + 20 * SECOND_NS
+    while !done() {
+        if std.sys.Clock.now() > deadline { std.test.fail_msg("gave up waiting until $what") }
+        nap(25)
+    }
+}

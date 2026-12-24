@@ -1,0 +1,136 @@
+namespace chonk
+
+test "cancel stops a running job and one that is still waiting" {
+    provide { Real } {
+        let box = Sandbox.new()?
+        let running = box.start_running(box.until_file("never", 0))?
+        box.fill_memory()?
+        let waiting = box.start(["--", "echo", "ran"])?
+        until("the second one waits") { => box.is_waiting(waiting.job) }
+        assert code(box.chonk(["cancel", "${waiting.job}"])?) == 0
+        assert code(box.chonk(["cancel", "${running.job}"])?) == 0
+        assert running.wait() == 130
+        assert waiting.wait() == 130
+        assert box.read(waiting.out) == ""
+        assert code(box.chonk(["cancel", "${running.job}"])?) == 125
+    }
+}
+
+test "a helper gets to clean up after the job it watches is stopped" {
+    provide { Real } {
+        let box = Sandbox.new()?
+        box.set_rules([("reap.grace", "'3s'")])?
+        // The helper runs in a session of its own, and cleans up once the job is gone.
+        let script = r#"eval "$2"
+            setsid sh -c 'while kill -0 $1; do sleep 0.05; done; sleep 0.3; mv "$0" "$0.done"' "$1" $$ >/dev/null 2>&1 &
+            touch "$1"; while :; do sleep 0.05; done"#
+        for (name, setup) in [("polite", ":"), ("stubborn", "trap '' TERM")] {
+            let run = box.start(["--", "sh", "-c", script.clone(), "sh", box.file(name), setup.clone()])?
+            until("it started") { => std.sys.Fs.exists(box.file(name)) ?? false }
+            assert code(box.chonk(["cancel", "${run.job}"])?) == 0
+            assert run.wait() == 130
+            assert std.sys.Fs.exists(box.file("$name.done"))?
+        }
+    }
+}
+
+fn Sandbox.shown(box: Sandbox) -> Vec<u64> needs { std.sys.Process } fails { std.sys.IoError } {
+    [line.order.id for line in box.status()?.jobs]
+}
+
+test "status shows the jobs that finished last, even one that started long ago" {
+    provide { Real } {
+        let box = Sandbox.new()?
+        let long = box.start_running(box.until_file("go", 0))?
+        for _ in 0..10 { let _ = box.chonk(["run", "-q", "light", "--", "true"])? }
+        box.write("go", "")?
+        assert long.wait() == 0
+        until("it shows as the latest") { =>
+            let shown = box.shown() ?? []
+            shown.len() == 10 && shown[9] == long.job
+        }
+        Machine.send(box.daemon(), SIGKILL)
+        assert box.shown()?[9] == long.job
+    }
+}
+
+test "nothing starts while chonk is paused" {
+    provide { Real } {
+        let box = Sandbox.new()?
+        let _ = box.chonk(["pause"])?
+        let run = box.start(["--", "echo", "ran"])?
+        until("it says why") { => box.read(run.err).contains("paused") }
+        assert box.read(run.out) == ""
+        let _ = box.chonk(["resume"])?
+        assert run.wait() == 0
+    }
+}
+
+test "an --alone job gets the machine to itself" {
+    provide { Real } {
+        let box = Sandbox.new()?
+        box.set_rules([("start.overtake_for", "'0s'")])?
+        let before = box.start_running(box.until_file("first", 0))?
+        let args: Vec<str> = ["--alone"]
+        args.append_cloned(box.until_file("second", 0))
+        let alone = box.start(args)?
+        until("it waits for the other") { => box.read(alone.err).contains("runs alone") }
+        let after = box.start(["--", "echo", "ran"])?
+        until("that one waits for it") { => box.read(after.err).contains("run alone") }
+        box.write("first", "")?
+        until("it runs") { => box.is_running(alone.job) }
+        assert box.is_waiting(after.job)
+        box.write("second", "")?
+        assert before.wait() == 0
+        assert alone.wait() == 0
+        assert after.wait() == 0
+    }
+}
+
+test "the machine gets a moment of rest before an --alone job, even after a very short one" {
+    provide { Real } {
+        let box = Sandbox.new()?
+        let _ = box.chonk(["pause"])?
+        let short = box.start(["--", "true"])?
+        let alone = box.start(["--alone", "--", "true"])?
+        // Nothing ran for long enough by now, so only the short job can make the other one wait.
+        nap(6000)
+        let _ = box.chonk(["resume"])?
+        assert short.wait() == 0
+        assert alone.wait() == 0
+        let .Some(Progress { phase: .Done { at: rest_from, .. }, .. }) = box.progress(short.job) else {
+            return std.test.fail_msg("the short job isn't done")
+        }
+        let .Some(Progress { phase: .Done { started: .Some(began), .. }, .. }) = box.progress(alone.job) else {
+            return std.test.fail_msg("the other job never started")
+        }
+        assert began > rest_from + 4000
+    }
+}
+
+test "an --alone job runs next to background jobs" {
+    provide { Real } {
+        let box = Sandbox.new()?
+        box.set_rules([("queues.servers.background", "true")])?
+        let args: Vec<str> = ["-q", "servers"]
+        args.append_cloned(box.until_file("go", 0))
+        let server = box.start_running(args)?
+        assert code(box.chonk(["run", "--alone", "--", "echo", "ran"])?) == 0
+        assert box.is_running(server.job)
+        box.write("go", "")?
+        assert server.wait() == 0
+    }
+}
+
+test "config changes are picked up, and a broken config leaves the last good one in use" {
+    provide { Real } {
+        let box = Sandbox.new()?
+        box.set_rules([("queues.nightly.priority", "-5")])?
+        until("the new queue works") { =>
+            (try box.chonk(["run", "-q", "nightly", "--", "true"])) is .Ok(result) && code(result) == 0
+        }
+        box.set_rules([("memory.start_below", "'lots'")])?
+        until("the problem shows") { => (try box.chonk(["status"])) is .Ok(now) && now.stdout.contains("start_below") }
+        assert code(box.chonk(["run", "-q", "nightly", "--", "true"])?) == 0
+    }
+}

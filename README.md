@@ -179,7 +179,7 @@ chonk then goes by that folder alone.
 ```sh
 make check   # types and lint
 make test    # unit tests
-make e2e     # runs the real program against made-up memory numbers, needs Node 24
+make e2e     # runs the real program against made-up memory numbers
 ```
 
 The end-to-end tests don't put load on your machine. They point chonk at a folder with fake cgroup files.

@@ -1,0 +1,71 @@
+namespace chonk
+
+/// `chonk top` refuses to run without a terminal, so `script` gives it one. The file `screen` gets all it draws.
+fn Sandbox.start_top(box: Sandbox) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.argv_command(["script", "-qec", "stty rows 40 cols 120; exec ${box.program} top", "/dev/null"])
+    let env = box.env.clone()
+    env.retain { entry => !entry.starts_with("TERM=") }
+    env.push("TERM=xterm-256color")
+    command.env = .Some(env)
+    std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .File { path: box.file("screen"), append: true }, stderr: .MergeStdout,
+        own_group: true, reset_sigpipe: true,
+    })?
+}
+
+/// Whether it ends soon and without an error.
+fn quits(mut top: std.sys.IoChild) -> bool fails { std.sys.IoError } {
+    std.sys.IoChild.write_all(mut top, "q")?
+    std.sys.IoChild.wait_within(mut top, 5 * SECOND_NS)? == .Some(.Code { code: 0 })
+}
+
+test "top shows the jobs and their output, keeps up with them, and quits with q" {
+    provide { Real } {
+        let box = Sandbox.new()?
+        // The command shows on the screen too, so it can't hold the exact output.
+        let script = "echo sum $$((40+2)); until [ -e ${box.file("go")} ]; do sleep 0.05; done; echo end $$((50+4))"
+        let run = box.start_running(["--", "sh", "-c", script])?
+
+        let top = box.start_top()?
+        defer std.sys.IoChild.abort(move top)
+        until("it shows the output") { =>
+            let screen = box.read("screen")
+            screen.contains("output of ${run.job}") && screen.contains("sum 42")
+        }
+        until("it shows a sample of the memory") { =>
+            ![c for c in box.read("screen").chars() if c > '\u{2800}' && c <= '\u{28ff}'].is_empty()
+        }
+        box.write("go", "")?
+        assert run.wait() == 0
+        until("it shows that the job ended") { => box.read("screen").contains("✓") && box.read("screen").contains("end 54") }
+        assert quits(mut top)?
+        assert box.read("screen").contains("\u{1b}[?1049l")
+    }
+}
+
+test "top keeps showing the last it knows while the daemon is stuck, and still quits" {
+    provide { Real } {
+        let box = Sandbox.new()?
+        let run = box.start(["--", "sleep", "60"])?
+        let top = box.start_top()?
+        defer std.sys.IoChild.abort(move top)
+        until("it shows the job") { => box.read("screen").contains("output of ${run.job}") }
+        Machine.send(box.daemon(), std.os.SIGSTOP)
+        // More callers than the daemon's socket has room for. They stay until the test is over.
+        for _ in 0..100 {
+            let caller = std.os.unix_connect_nonblocking(box.home.file("socket")) catch { std.os.Errno { .. } => break }
+            let _ = std.os.into_raw(move caller)
+        }
+        until("it says so") { => box.read("screen").contains("daemon doesn't answer") }
+        assert quits(mut top)?
+    }
+}
+
+test "top needs a terminal" {
+    provide { Real } {
+        let box = Sandbox.new()?
+        let top = box.chonk(["top"])?
+        assert code(top) == 125
+        assert top.stderr.contains("needs a terminal")
+    }
+}

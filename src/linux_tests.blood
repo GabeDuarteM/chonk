@@ -160,26 +160,30 @@ test "birth tells processes apart by their start time" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, LinuxSys, LinuxMachine } {
         write_files([
             process(20, "sh", "S", 10, 4242),
-            process(21, "a) b (c", "R", 10, 77),
-            process(22, ") Z 1 (", "S", 10, 78),
             process(23, "sh", "Z", 10, 4243),
             File { path: "/proc/26/stat", text: "26 (sh) S 10" },
         ])?
-        let odd = std.bytes.of_str("24 (")
-        odd.push(255)
-        odd.append_copy(std.bytes.of_str(") S 10 1 1 0 -1 4194304 1 0 0 0 5 5 0 0 20 -5 1 0 79 1000 50 0\n"))
-        std.sys.Fs.make_dir_all("/proc/24")?
-        std.sys.Fs.write("/proc/24/stat", odd)?
         let cases: Vec<(str, u32, Option<u64>)> = [
             ("plain", 20, .Some(4242)),
-            ("brackets and spaces in the name", 21, .Some(77)),
-            ("a name that looks like the fields after it", 22, .Some(78)),
             ("zombie", 23, .None),
-            ("a name that isn't text", 24, .Some(79)),
             ("gone", 25, .None),
             ("cut off", 26, .None),
         ]
         for (name, pid, want) in cases { std.test.assert_eq(name, Machine.birth(pid), want) }
+    }
+}
+
+test "a process can have any name" {
+    let odd: [u8] = [')', '(', ' ', 'Z', '1', 10, 255]
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, LinuxSys, LinuxMachine } {
+        std.sys.Fs.make_dir_all("/proc/24")?
+        verify.property(name: "process name", trials: 300) { mut t =>
+            let text = std.bytes.of_str("24 (")
+            for _ in 0..t.uint_span(0, 15) { text.push(odd[t.pick(odd.len())]) }
+            text.push_str(") S 10 1 6 0 -1 4194304 1 0 0 0 5 5 0 0 20 -5 1 0 79 1000 50 0\n")
+            std.sys.Fs.write("/proc/24/stat", text) ?? ()
+            Machine.birth(24) == .Some(79) && Machine.session(24) == .Some(6) && Machine.descendants(10) == [24]
+        }
     }
 }
 
