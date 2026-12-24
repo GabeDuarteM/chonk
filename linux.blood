@@ -132,19 +132,52 @@ priv fn number_after(text: [u8], name: str) -> Option<u64> {
 }
 
 priv fn read_cpu() -> CpuSample needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let allowed = allowed_cores()
     let buffer = std.bytes.Bytes.new()
     read_file("/proc/stat", mut buffer)?
-    // The first line is "cpu", then user nice system idle iowait irq softirq steal. The two after that are already
-    // counted in user and nice.
-    let at: u64 = 3
-    let ticks: Vec<u64> = []
-    while ticks.len() < 8 {
-        let .Some(count) = next_number(buffer, mut at) else { fail unreadable("/proc/stat") }
-        ticks.push(count)
+    let lines = [line.clone() for line in std.text.from_utf8_lossy(buffer).lines() if line.starts_with("cpu")]
+    // The first line is about all the cores listed after it. In some containers those are only ours already, with other
+    // numbers than Linux gives them.
+    let limited = !allowed.is_empty() && allowed.len() + 1 < lines.len()
+    let sample = CpuSample { at: std.sys.Clock.now(), busy: 0, total: 0 }
+    for line in lines {
+        // "cpu3", then user nice system idle iowait irq softirq steal. The two after that are already counted in user
+        // and nice.
+        let words = [word.clone() for word in line.split(" ") if !word.is_empty()]
+        let core = number(words[0][3..])
+        let ours = if core is .Some(n) { limited && allowed.contains(n) } else { !limited }
+        if !ours { continue }
+        if words.len() < 9 { fail unreadable("/proc/stat") }
+        for i in 1..9 {
+            let .Some(ticks) = number(words[i]) else { fail unreadable("/proc/stat") }
+            sample.total += ticks
+            if i != 4 && i != 5 { sample.busy += ticks }
+        }
     }
-    let total: u64 = 0
-    for count in ticks { total += count }
-    CpuSample { at: std.sys.Clock.now(), busy: total - ticks[3] - ticks[4], total }
+    if sample.total == 0 { fail unreadable("/proc/stat") }
+    sample
+}
+
+/// The cores this process may run on, which can be fewer than there are in a container. Empty when Linux doesn't say.
+priv fn allowed_cores() -> Vec<u64> needs { std.sys.Fs } {
+    let found: Vec<u64> = []
+    let buffer = std.bytes.Bytes.new()
+    read_file("/proc/self/status", mut buffer) catch { std.sys.IoError { .. } => return found }
+    for line in std.text.from_utf8_lossy(buffer).lines() {
+        // Like "0-7,16".
+        let list = std.text.strip_prefix(line, "Cpus_allowed_list:\t") catch { NotFound => continue }
+        for range in list.split(",") {
+            let ends = range.split("-")
+            if number(ends[0]) is .Some(first) && number(ends[ends.len() - 1]) is .Some(last) {
+                for core in first..last + 1 { found.push(core) }
+            }
+        }
+    }
+    found
+}
+
+priv fn number(text: str) -> Option<u64> {
+    .Some(std.num.parse_u64(text) catch { std.Malformed { .. } | std.Overflow { .. } => return .None })
 }
 
 priv fn busy_share(mut kept: Vec<CpuSample>, sample: CpuSample) -> u64 {

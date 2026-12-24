@@ -152,6 +152,7 @@ chonk then goes by that folder alone.
 
 ## Good to know
 
+- CPU use only counts the cores that chonk may run on, which matters in a container that's limited to some of them.
 - Memory use leaves out the file cache, because Linux gives that back when programs need it.
 - chonk writes job output, commands and folders to `~/.local/state/chonk`, which only you can read. It never writes a job's environment to disk.
 - What chonk itself has to say goes to stderr, so stdout only has the command's output.

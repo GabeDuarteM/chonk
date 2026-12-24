@@ -27,7 +27,9 @@ priv fn cgroup(folder: str, limit: str) -> [File; 3] {
 
 priv fn cpu_line(busy: u64, idle: u64, iowait: u64) -> File {
     // Guest time is part of user time already, so it must not count twice.
-    File { path: "/proc/stat", text: "cpu  $busy 0 0 $idle $iowait 0 0 0 $busy 0\ncpu0 1 1 1 1 1 1 1 1 1 1\n" }
+    let ours = "$busy 0 0 $idle $iowait 0 0 0 $busy 0"
+    // Cores 1 and 2 are always busy, but they aren't ours.
+    File { path: "/proc/stat", text: "cpu  9 9 9 9 9 9 9 9 9 9\ncpu0 1 0 0 1 0 0 0 0 0 0\ncpu1 ${busy * 9} 0 0 0 0 0 0 0 0 0\ncpu2 ${busy * 9} 0 0 0 0 0 0 0 0 0\ncpu12 $ours\n" }
 }
 
 priv fn process(pid: u32, name: str, state: str, parent: u32, started: u64) -> File {
@@ -137,7 +139,10 @@ test "CPU is the busy share of the last few seconds" {
         (60, 0, 0), // what happened a minute ago doesn't count
     ]
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, LinuxSys, LinuxMachine } {
-        write_files([File { path: "/proc/meminfo", text: MEMINFO }])?
+        write_files([
+            File { path: "/proc/meminfo", text: MEMINFO },
+            File { path: "/proc/self/status", text: "Name:\tchonk\nCpus_allowed:\t1801\nCpus_allowed_list:\t0,11-12\n" },
+        ])?
         let busy: u64 = 50_000
         let waiting: u64 = 70_000
         for at in 0..steps.len() {
@@ -320,5 +325,16 @@ test "launch gives a program its own session and only its log to write to" {
         assert collected(done.pid.to_u32()) == .Some(.Code { code: 7 })
         assert std.sys.Fs.read_text(log)? == "earlier\nown session\n/\noops\na  b\n"
         assert LinuxSys.fcntl(lock, F_GETFD, 0) == 0
+    }
+}
+
+test "CPU still reads when a container numbers its cores from 0" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, LinuxSys, LinuxMachine } {
+        write_files([
+            File { path: "/proc/meminfo", text: MEMINFO },
+            File { path: "/proc/self/status", text: "Name:\tchonk\nCpus_allowed_list:\t8-9\n" },
+            File { path: "/proc/stat", text: "cpu  9 9 9 9 9 9 9 9 9 9\ncpu0 1 0 0 1 0 0 0 0 0 0\ncpu1 1 0 0 1 0 0 0 0 0 0\n" },
+        ])?
+        std.test.assert_eq("cpu", Machine.read(Config.default().memory)?.cpu, 0)
     }
 }
