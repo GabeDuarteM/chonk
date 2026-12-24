@@ -2,6 +2,8 @@
 
 chonk keeps a Linux machine busy without overloading it. Put `chonk run --` in front of a heavy command, and the command starts when there's enough free memory and CPU for it.
 
+![`chonk top` in a terminal: graphs of the memory and the CPU, the queues, running, waiting and finished jobs, and the output of the selected job](docs/top.png)
+
 It's made for machines where several coding agents, or people, start builds and test suites at the same time. Without a queue, those runs fill the memory and slow each other down. With a fixed "two jobs at a time" limit, the machine sits half idle. chonk looks at how full the machine is and starts as many jobs as fit.
 
 ```console
