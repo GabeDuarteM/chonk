@@ -19,12 +19,14 @@ chonk is new, and so is [Blood](https://blood-lang.org), the language it's writt
 
 ## Install
 
-There are no packages yet, so you build it yourself. You need Linux with cgroup v2, `clang`, and Blood 0.0.22. Other Blood versions may not build it, because the language still changes with every release.
+There are no packages yet, so you build it yourself. You need Linux with cgroup v2, `clang`, musl (`musl-dev` on Debian and Ubuntu, `musl` on Arch), and Blood 0.0.22. Other Blood versions may not build it, because the language still changes with every release.
 
 ```sh
 make build
 install build/chonk ~/.local/bin/
 ```
+
+The program doesn't need anything else installed, so you can copy it to other machines with the same kind of processor.
 
 There's nothing to set up. The first command starts a small daemon in the background.
 
