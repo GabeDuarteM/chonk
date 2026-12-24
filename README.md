@@ -73,7 +73,7 @@ Run builds, type checks and test suites through `chonk run -- COMMAND`, and quic
 
 **Running alone.** An `--alone` job waits until no other job runs. Other jobs can still start in the meantime, but once it has waited 10 minutes, it holds back the ones behind it.
 
-**Stopping.** When memory stays over 85% for a minute, or over 90% for 10 seconds, chonk stops the job that started last and puts it back in the queue. The job gets 15 seconds to clean up. Anything it moved to a session of its own (with `setsid`, for example) is left alone until the rest of the job is gone, then gets 5 seconds to finish by itself before chonk stops it too. That way a script's helper can still remove a container. The job runs again from the start after a minute, and that wait doubles each time. After being stopped three times, a job is protected. chonk never stops the oldest job, so at least one always gets to finish.
+**Stopping.** When memory stays over 85% for a minute, or over 90% for 10 seconds, chonk stops the job that started last and puts it back in the queue. The job gets 15 seconds to clean up. Anything it moved to a session of its own (with `setsid`, for example) is left alone until the rest of the job is gone, then gets 5 seconds to finish by itself before chonk stops it too. That way a script's helper can still remove a container. The job runs again from the start after a minute, and that wait doubles each time. After being stopped three times, a job is protected. chonk never stops the oldest job, so at least one always gets to finish. A slow disk doesn't keep chonk from stopping jobs, even when the rest of it has to wait for a write.
 
 A job that chonk may stop has to be safe to run twice. Use `--protected` for the others.
 

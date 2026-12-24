@@ -3,7 +3,7 @@ namespace chonk
 const TICK_NS: u64 = 250000000
 const LOOK_EVERY: u64 = SECOND
 const CLEAN_UP_EVERY: u64 = HOUR
-/// How long an order may take to show up in a job's progress before it's given again.
+/// How long a start may take to show up in a job's progress before it's given again.
 const ORDER_PATIENCE: u64 = 3 * SECOND
 /// How long a new keeper has to show up. Longer than it ever needs, since the machine may be overloaded.
 const KEEPER_PATIENCE: u64 = MINUTE
@@ -11,6 +11,7 @@ const KEEPER_PATIENCE: u64 = MINUTE
 const CALLER_PATIENCE_NS: u64 = 1000000000
 const SHOWN_FINISHED: u64 = 10
 const NOTICEABLE_CPU: u64 = 20
+const WAS_STOPPED: str = "was stopped to free memory and is back in the queue"
 const KEPT_SAMPLES: u64 = HOUR / SAMPLE_EVERY
 
 @derive(Copy)
@@ -25,6 +26,7 @@ priv struct Active {
     told: Option<Told>
     cancel_soon: bool
     used: u64
+    empty: bool
     peak: u64
 }
 
@@ -41,7 +43,6 @@ priv struct Daemon {
     /// The job each ticket got.
     tickets: Map<str, u64>
     jobs: Vec<Active>
-    trend: Trend
     /// `.None` when the last look failed.
     reading: Option<Reading>
     waits: Vec<Wait>
@@ -57,10 +58,11 @@ priv struct Daemon {
 pub fn serve(home: Home)
     needs {
         Machine, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Net, std.sys.Unix,
-        std.sys.Poll, std.sys.ProcSys
+        std.sys.Poll, std.sys.ProcSys, std.tasks.Tasks
     }
     fails { std.sys.IoError }
 {
+    Machine.stay_in_memory()
     std.sys.Fs.make_dir_all(home.root)?
     // Logs can hold secrets, so nobody else gets to look in.
     Machine.make_private(home.root)?
@@ -88,17 +90,24 @@ pub fn serve(home: Home)
     std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
 
     let d = Daemon.open(home)?
-    let events: Vec<std.sys.PollEvent> = []
-    loop {
-        d.tick(wall_ms())
-        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(TICK_NS))?
-        let signal = std.sys.Signals.try_recv(watcher)?
-        if signal is .Some(.Term) | .Some(.Int) { return }
+    let handover = std.sync.Mutex.new(Handover.new())
+    defer { let _ = std.sync.Mutex.into_inner(move handover) }
+    scope {
+        let daemon = std.perf.thread_id()
+        let watching = fork { stand_in(handover, daemon) }
+        defer watching.cancel()
+        let events: Vec<std.sys.PollEvent> = []
         loop {
-            let client = std.sys.Unix.accept(listener) catch { std.sys.IoError { .. } => break }
-            defer std.sys.Net.close_quiet(move client)
-            let carry_on = d.answer(client) catch { std.sys.IoError { .. } => true }
-            if !carry_on { return }
+            d.tick(handover)
+            let _ = std.sys.Poll.wait(mut poller, mut events, .Some(TICK_NS))?
+            let signal = std.sys.Signals.try_recv(watcher)?
+            if signal is .Some(.Term) | .Some(.Int) { return }
+            loop {
+                let client = std.sys.Unix.accept(listener) catch { std.sys.IoError { .. } => break }
+                defer std.sys.Net.close_quiet(move client)
+                let carry_on = d.answer(client) catch { std.sys.IoError { .. } => true }
+                if !carry_on { return }
+            }
         }
     }
 }
@@ -116,7 +125,6 @@ priv fn Daemon.open(home: Home) -> Daemon
         history: load<History>(home.file("history.json")) ?? History { next_id: 1, seen: [] },
         tickets: Map.new(),
         jobs: [],
-        trend: Trend.new(),
         reading: .None,
         waits: [],
         finished: [],
@@ -154,7 +162,7 @@ priv fn Daemon.remember_finished(mut d: Daemon, mut ended: Vec<(u64, u64)>) {
 priv fn Active.new(order: Order, folder: str, progress: Option<Progress>) -> Active needs { std.sys.Fs } {
     Active {
         order: order.clone(), folder: folder.clone(), key: command_key(order.wanted.dir, order.wanted.command),
-        progress: progress.clone(), told: .None, cancel_soon: false, used: 0, peak: 0,
+        progress: progress.clone(), told: .None, cancel_soon: false, used: 0, empty: true, peak: 0,
     }
 }
 
@@ -172,49 +180,71 @@ priv fn job_ids(home: Home) -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoE
 }
 
 /// Can't fail, because whatever is wrong with one job or the disk shouldn't stop the daemon from watching the memory.
-priv fn Daemon.tick(mut d: Daemon, now: u64) needs { Machine, std.sys.Fs } {
+priv fn Daemon.tick(mut d: Daemon, handover: std.sync.Mutex<Handover>) needs { Machine, std.sys.Fs, std.sys.Clock } {
     while Machine.collect_child().is_some() {}
-    let changed = d.catch_up(now)
+    let changed = d.catch_up(wall_ms())
+    // The disk may have taken its time, so what's decided goes by the time and the memory after that.
+    let now = wall_ms()
     let look = now >= d.looked_at + LOOK_EVERY || now < d.looked_at
     if !look && !changed { return }
     if look {
-        d.looked_at = now
         d.reload_config()
+        now = wall_ms()
+        d.looked_at = now
     }
-    let .Some(config) = d.config else {
-        d.hold_all(.ConfigBroken, now)
-        return
+    let notes = handover.with { mut h => d.decide(mut h, look, now) }
+    for j in d.jobs {
+        for (id, text) in notes { if id == j.order.id { j.note(text) } }
     }
-    if look { d.look(config.memory) }
-    if now >= d.cleaned_at + CLEAN_UP_EVERY {
+    if d.config is .Some(config) && now >= d.cleaned_at + CLEAN_UP_EVERY {
         d.cleaned_at = now
         d.forget_old_jobs(config.keep, now)
     }
+}
+
+/// Returns the notes to write for each job. `tick` writes them, since nothing here may wait for the disk.
+priv fn Daemon.decide(mut d: Daemon, mut h: Handover, look: bool, now: u64) -> Vec<(u64, str)> needs { Machine } {
+    h.at = now
+    let notes: Vec<(u64, str)> = []
+    for j in mut d.jobs {
+        if !h.stopped.contains(j.order.id) { continue }
+        notes.push((j.order.id, WAS_STOPPED))
+        if j.stage(now) is .Running { .. } { j.told = .Some(Told { stage: .Stopping, at: now }) }
+    }
+    h.stopped = []
+    let .Some(config) = d.config else {
+        d.hold_all(.ConfigBroken, now)
+        return notes
+    }
+    if look { d.look(config.memory) }
     let jobs = d.jobs_for_policy(now)
     let .Some(reading) = d.reading else {
         d.hold_all(.MemoryUnknown, now)
-        return
+        return notes
     }
     if look {
-        d.trend.observe(config, jobs, reading, now)
+        h.trend.observe(config, jobs, reading, now)
         d.sample(reading, now)
     }
-    let plan = plan(config, jobs, reading, d.trend, d.paused, now)
+    let plan = plan(config, jobs, reading, h.trend, d.paused, now)
     for j in mut d.jobs {
         if plan.start.contains(j.order.id) {
-            if j.order.wanted.alone && reading.cpu >= NOTICEABLE_CPU {
-                j.note("isn't really alone, other programs use ${reading.cpu}% of the CPU")
-            }
             j.tell(START, .Running { since: now }, now)
-            d.trend.started(config, j.order.wanted.queue)
+            h.trend.started(config, j.order.wanted.queue)
+            if j.order.wanted.alone && reading.cpu >= NOTICEABLE_CPU {
+                notes.push((j.order.id, "isn't really alone, other programs use ${reading.cpu}% of the CPU"))
+            }
         }
         if plan.reap == .Some(j.order.id) {
-            j.note("was stopped to free memory and is back in the queue")
             j.tell(REAP, .Stopping, now)
-            d.trend.reaped()
+            h.trend.reaped()
+            notes.push((j.order.id, WAS_STOPPED))
         }
     }
     d.waits = plan.waiting
+    h.config = d.config.clone()
+    h.held = [Held { job: j.for_policy(d.history, now), keeper: p.keeper } for j in d.jobs if j.progress is .Some(p)]
+    notes
 }
 
 priv fn Daemon.hold_all(mut d: Daemon, why: Hold, now: u64) {
@@ -288,7 +318,10 @@ priv fn Daemon.look(mut d: Daemon, rules: MemoryRules) needs { Machine } {
     }
     let used = Machine.memory_under([p.keeper.pid for j in d.jobs if j.progress is .Some(p)])
     for j in mut d.jobs {
-        if j.progress is .Some(p) { j.used = used.lookup(p.keeper.pid) ?? 0 }
+        if j.progress is .Some(p) {
+            j.used = used.lookup(p.keeper.pid) ?? 0
+            j.empty = !used.contains(p.keeper.pid)
+        }
         j.peak = std.num.max(j.peak, j.used)
     }
 }
@@ -309,7 +342,8 @@ priv fn Daemon.jobs_memory(d: Daemon, memory: Pool) -> u64 {
 }
 
 priv fn Active.stage(j: Active, now: u64) -> Stage {
-    if j.told is .Some(told) && now < told.at + ORDER_PATIENCE { return told.stage }
+    // A keeper never misses an order to stop, but the disk may take long to say so.
+    if j.told is .Some(told) && (told.stage == .Stopping || now < told.at + ORDER_PATIENCE) { return told.stage }
     let .Some(p) = j.progress else { return .Waiting }
     match p.phase {
         .Waiting => .Waiting,
@@ -333,7 +367,7 @@ priv fn Active.for_policy(j: Active, history: History, now: u64) -> Job {
     Job {
         id: j.order.id, queue: j.order.wanted.queue.clone(), stage: j.stage(now), submitted: j.order.submitted,
         protected: j.order.wanted.protected, alone: j.order.wanted.alone, expected: j.expected(history), used: j.used,
-        reaps, reaped_at,
+        empty: j.empty, reaps, reaped_at,
     }
 }
 

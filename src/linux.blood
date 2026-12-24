@@ -5,12 +5,14 @@ priv const CGROUPS: str = "/sys/fs/cgroup"
 priv const CPU_WINDOW_NS: u64 = 5_000_000_000
 priv const SYSTEMD_TIMEOUT_NS: u64 = 5_000_000_000
 priv const PR_SET_CHILD_SUBREAPER: i32 = 36
+priv const MCL_CURRENT: i32 = 1
 priv const F_GETFD: i32 = 1
 priv const F_SETFD: i32 = 2
 priv const FD_CLOEXEC: i32 = 1
 
-pub extern service LinuxSys {
+pub shareable extern service LinuxSys {
     fn prctl(option: i32, ...arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32 fails { std.os.Errno } = "prctl"
+    fn mlockall(flags: i32) -> i32 = "mlockall"
     fn waitpid(pid: i32, mut status: std.sys.SpawnStatus, options: i32) -> i32 = "waitpid"
     fn fcntl(fd: i32, command: i32, ...arg: i32) -> i32 = "fcntl"
     fn fchmod(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod"
@@ -52,10 +54,16 @@ pub layer LinuxMachine: Machine needs { std.sys.Fs, std.sys.Clock, std.sys.Proce
         let totals: Map<u32, u64> = Map.new()
         for pid in pids {
             let total: u64 = 0
-            for process in processes_under(children, pid) { total += own_memory(process, mut buffer) }
-            totals.insert(pid, total)
+            let processes = processes_under(children, pid)
+            for process in processes { total += own_memory(process, mut buffer) }
+            if !processes.is_empty() { totals.insert(pid, total) }
         }
         totals
+    }
+
+    fn stay_in_memory() {
+        // Nothing depends on it, and there may be a limit on it.
+        let _ = LinuxSys.mlockall(MCL_CURRENT)
     }
 
     fn adopt_orphans() fails { std.sys.IoError } {

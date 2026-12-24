@@ -81,6 +81,33 @@ test "a full disk doesn't keep a job from being stopped" {
     }
 }
 
+test "a disk that hangs doesn't keep jobs from being stopped" {
+    provide { Real } {
+        let box = Sandbox.new()?
+        let oldest = box.start_running(box.until_file("go", 0))?
+        let middle = box.start_running(box.until_file("go", 0))?
+        let newest = box.start_running(box.until_file("go", 0))?
+        // Writing to a pipe that nobody reads hangs too. This job's `chonk run` would read it, so that goes first.
+        Machine.send(newest.pid, SIGKILL)
+        assert newest.wait() == 137
+        let pipe = notes_path(box.home.job(newest.job))
+        let _ = std.sys.Process.run_status(std.sys.argv_command(["mkfifo", pipe.clone()]))?
+
+        box.set_memory(95)?
+        until("it was stopped") { => box.reaps(newest.job) == 1 }
+        until("the next one was stopped too") { => box.reaps(middle.job) == 1 }
+        assert box.reaps(oldest.job) == 0
+
+        box.set_memory(20)?
+        box.write("go", "")?
+        let _ = std.sys.Process.run_status(std.sys.argv_command(["sh", "-c", "cat \"$$0\"; rm \"$$0\"", pipe]))?
+        assert code(box.chonk(["wait", "${newest.job}"])?) == 0
+        assert middle.wait() == 0
+        assert oldest.wait() == 0
+        assert box.read(middle.err).contains("was stopped to free memory")
+    }
+}
+
 test "a job that was cancelled while the disk was full never starts" {
     provide { Real } {
         let box = Sandbox.new()?
