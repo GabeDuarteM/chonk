@@ -1,0 +1,181 @@
+namespace chonk
+
+const AT: u64 = 13 * HOUR
+
+priv fn on_screen(id: u64, command: str, move phase: Phase, used: u64, waiting_for: Option<Hold>) -> Line {
+    let line = shown(id, command, .Some(phase), .None, waiting_for)
+    line.order.submitted = AT - 2 * MINUTE
+    line.used = used
+    line
+}
+
+priv fn busy() -> Dashboard {
+    let failed = Phase.Done { started: .Some(AT - 5 * MINUTE), at: AT - 4 * MINUTE, end: .Exited { code: 2 } }
+    let passed = Phase.Done { started: .Some(AT - 2 * MINUTE), at: AT - MINUTE, end: .Exited { code: 0 } }
+    let alone = on_screen(5, "bench", .Waiting, 0, .Some(.WaitingToBeAlone))
+    alone.order.wanted.alone = true
+    let projects: Map<u64, str> = Map.new()
+    for id in 1..=5 { projects.insert(id, "shop") }
+    let d = Dashboard {
+        snapshot: Snapshot {
+            overview: Overview {
+                jobs: [
+                    on_screen(1, "lint", move failed, 0, .None),
+                    on_screen(2, "/usr/bin/vitest run /srv/shop/cart.test.ts", move passed, 0, .None),
+                    on_screen(3, "make -C /srv/shop build", .Running { since: AT - 20 * SECOND }, 1 << 30, .None),
+                    on_screen(4, "tsc", .Waiting, 0, .Some(.WarmingUp { job: 3, until: AT + 40 * SECOND })),
+                    alone,
+                ],
+                memory: Pool { used: 3 << 30, total: 4 << 30 }, cpu: 50, paused: false, problem: .None,
+            },
+            limits: .Some(Limits { start_below: 70, reap_above: 85, hold_above: 90 }),
+            queues: [
+                QueueLimit { name: "heavy", max_jobs: .None },
+                QueueLimit { name: "light", max_jobs: .Some(8) },
+            ],
+            first_in_line: .Some(4),
+            jobs_memory: 1 << 30,
+            samples: [
+                Sample { memory: 25, jobs: 0, cpu: 100 },
+                Sample { memory: 50, jobs: 25, cpu: 100 },
+                Sample { memory: 75, jobs: 25, cpu: 50 },
+                Sample { memory: 75, jobs: 25, cpu: 50 },
+            ],
+        },
+        trouble: .None, projects, picked: .None, output: ["compiling", "linking"],
+    }
+    sort_lines(mut d.snapshot.overview.jobs)
+    d
+}
+
+priv fn screen_text(d: Dashboard, cols: u64, rows: u64) -> str {
+    let grid = terminal.new_grid(cols, rows)
+    paint(mut grid, d, AT)
+    let text = ""
+    for row in 0..rows {
+        let line = ""
+        for col in 0..cols { line.push(terminal.cell_text(grid, col, row)) }
+        text.push(std.text.trim_end(line))
+        text.push("\n")
+    }
+    text
+}
+
+test "the dashboard shows the machine, the jobs and the output of the selected one" {
+    let want = """
+        ╭─┐memory┌──────────────────────────────────┐3.0G of 4.0G┌─╮╭─┐cpu┌──────────────────────────┐50%┌─╮
+        │                                                          ││                                   ⣿  │
+        │ stops jobs above 85% ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄ ││                                   ⣿  │
+        │ starts jobs below 70% ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄⣿ ││                                   ⣿⣿ │
+        │                                                        ⣿ ││                                   ⣿⣿ │
+        │                                                       ⢸⣿ │╰──────────────────────────────────────╯
+        │                                                       ⢸⣿ │╭─┐queues┌─────────────────────────────╮
+        │                                                       ⣿⣿ ││ heavy    1 running         2 waiting │
+        │                                                       ⣿⣿ ││ light    0 of 8 running    0 waiting │
+        │ ■ chonk's jobs 1.0G   ■ the rest 2.0G                75% ││ next 4: measuring 3, 40s left        │
+        ╰─┘last 9m20s└─────────────────────────────────────────────╯╰──────────────────────────────────────╯
+        ╭─┐jobs┌────────────────────────────────────────────────────────────────────┐1 running  2 waiting┌─╮
+        │      Job Project    Command                          Queue      Time  Memory                     │
+        │▌●      3 shop       make -C shop build               heavy       20s  ■■■■■■■■■■■■■■■■■■    1.0G │
+        │ ○      4 shop       tsc                              heavy      2m0s  measuring 3, 40s left      │
+        │ ○      5 shop       bench                            alone      2m0s  waits to run alone         │
+        │ ✓      2 shop       vitest run cart.test.ts          heavy      1m0s  ok, 1m0s ago               │
+        │ ✗      1 shop       lint                             heavy      1m0s  failed (2), 4m0s ago       │
+        │                                                                                                  │
+        │                                                                                                  │
+        ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+        ╭─┐output of 3┌────────────────────────────────────────────────────────────────────────────────────╮
+        │ compiling                                                                                        │
+        │ linking                                                                                          │
+        │                                                                                                  │
+        │                                                                                                  │
+        │                                                                                                  │
+        │                                                                                                  │
+        │                                                                                                  │
+        ╰─┘↑↓ select└──┘q quit└────────────────────────────────────────────────────────────────────────────╯
+        """
+    assert screen_text(busy(), 100, 30) == "$want\n"
+}
+
+test "a job's meter fills up to the memory it's expected to use" {
+    let d = busy()
+    d.snapshot.overview.jobs[0].expected = .Some(2 << 30)
+    let grid = terminal.new_grid(100, 30)
+    paint(mut grid, d, AT)
+    let full = [col for col in 0..100u64 if terminal.cell_text(grid, col, 13) == "■" && terminal.cell_style(grid, col, 13).fg == BLUE]
+    assert full.len() == 9
+}
+
+test "the dashboard fits a small window, and says so when it can't" {
+    assert screen_text(busy(), 80, 18).contains("measuring 3, 40s left")
+    assert screen_text(busy(), 80, 18).contains("cpu 50%")
+    assert screen_text(busy(), 79, 18).contains("Needs a window of 80 by 18")
+    let _ = screen_text(busy(), 1, 1)
+    assert screen_text(busy(), PLENTY_OF_COLS, 18).contains("0 of 8 running    0 waiting")
+}
+
+test "queues that don't fit in a short window are counted" {
+    let d = busy()
+    let text = screen_text(d, 100, 24)
+    assert text.contains("light")
+    assert !text.contains("1 more")
+    d.snapshot.queues.push(QueueLimit { name: "servers", max_jobs: .Some(5) })
+    assert screen_text(d, 100, 24).contains("1 more")
+}
+
+test "both limits show when they're on the same row" {
+    let d = busy()
+    d.snapshot.limits = .Some(Limits { start_below: 80, reap_above: 89, hold_above: 90 })
+    let text = screen_text(d, 100, 24)
+    assert text.contains("starts jobs below 80%")
+    assert text.contains("stops jobs above 89%")
+}
+
+test "the dashboard works before there are jobs or a good config" {
+    let d = busy()
+    d.snapshot.overview.jobs = []
+    d.snapshot.overview.memory = Pool { used: 0, total: 0 }
+    d.snapshot.overview.problem = .Some("the config has a typo")
+    d.snapshot.limits = .None
+    d.snapshot.queues = []
+    d.snapshot.jobs_memory = 0
+    d.snapshot.first_in_line = .None
+    d.snapshot.samples = []
+    let text = screen_text(d, 100, 30)
+    assert text.contains("No jobs yet")
+    assert text.contains("the config has a typo")
+}
+
+test "the arrow keys move through the jobs, and the selection sticks to its job" {
+    let d = busy()
+    assert d.press(terminal.KEY_UP, 0)
+    assert d.picked == .Some(3)
+    assert d.press(terminal.KEY_DOWN, 0)
+    assert d.press(terminal.KEY_DOWN, 0)
+    assert d.picked == .Some(5)
+    d.snapshot.overview.jobs[2].progress = d.snapshot.overview.jobs[3].progress.clone()
+    sort_lines(mut d.snapshot.overview.jobs)
+    assert screen_text(d, 100, 30).contains("output of 5")
+    for _ in 0..9 { let _ = d.press(terminal.KEY_DOWN, 0) }
+    assert d.picked == .Some(1)
+    assert !d.press('q', 0)
+    assert !d.press('c', terminal.MOD_CTRL)
+}
+
+test "a job further down than the window is tall scrolls into view" {
+    let d = busy()
+    let last = d.snapshot.overview.jobs[2].clone()
+    for id in 6..40 {
+        last.order.id = id
+        d.snapshot.overview.jobs.push(last.clone())
+    }
+    assert !screen_text(d, 100, 30).contains("  39 ")
+    d.picked = .Some(39)
+    assert screen_text(d, 100, 30).contains("  39 ")
+}
+
+test "output shows without colors, and without what a progress bar wrote over" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("\x1b[32mok\x1b[0m one\r\n10%\r50%\r100%\nlast")
+    assert plain_lines(raw) == ["ok one", "100%", "last"]
+}

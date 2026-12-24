@@ -21,6 +21,8 @@ pub enum Command {
         @cli.Command(help: "Print it as JSON")
         json: bool
     }
+    @cli.Command(help: "Watch the machine and the jobs live")
+    Top
     @cli.Command(help: "Print a job's output so far")
     Logs {
         @cli.Command(positional: true, value_name: "JOB")
@@ -55,7 +57,7 @@ pub enum Command {
 const CHONK_FAILED: u8 = 125
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.ProcSys, LinuxMachine } {
+    provide { std.sys.Host, std.sys.ProcSys, LinuxMachine, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
         let args: Vec<str> = []
         for arg in std.os.args_bytes() {
             let text = arg.to_str() catch {
@@ -90,7 +92,7 @@ pub fn main() -> u8 {
 priv fn obey(move command: Command) -> u8
     needs {
         Machine, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Net, std.sys.Unix,
-        std.sys.Poll, std.sys.Stdio, std.sys.ProcSys
+        std.sys.Poll, std.sys.Stdio, std.sys.ProcSys, terminal.HostSys, std.os.Libc, std.os.ExitCleanup
     }
     fails { ClientError, std.sys.IoError }
 {
@@ -102,6 +104,7 @@ priv fn obey(move command: Command) -> u8
         .Status { json } => {
             if ask(home, .Status { job: .None })? is .Status(overview) { show(overview, json)? }
         }
+        .Top => top(home)?,
         .Logs { job } => {
             let log = open_log(home, job)?
             defer std.sys.Fs.close_quiet(move log)
@@ -119,7 +122,7 @@ priv fn obey(move command: Command) -> u8
 
 priv fn run(home: Home, queue: str, protected: bool, alone: bool, memory: Option<str>, command: Vec<str>) -> u8
     needs {
-        Machine, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll,
+        Machine, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.os.Libc, std.sys.Poll,
         std.sys.Stdio
     }
     fails { ClientError, std.sys.IoError }

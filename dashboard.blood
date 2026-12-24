@@ -1,0 +1,378 @@
+/// How `chonk top` looks. It only draws what it's given, so tests can look at it without a terminal.
+namespace chonk
+
+pub struct Dashboard {
+    /// Its jobs are in the order they show, see `sort_lines`.
+    pub snapshot: Snapshot
+    /// Why the snapshot is an old one, if it is.
+    pub trouble: Option<str>
+    /// The name of each job's project.
+    pub projects: Map<u64, str>
+    /// The job someone moved to. Until then it's the first one.
+    pub picked: Option<u64>
+    /// The end of the selected job's output.
+    pub output: Vec<str>
+}
+
+const FEWEST_COLS: u64 = 80
+const PLENTY_OF_COLS: u64 = 90
+const FEWEST_ROWS: u64 = 18
+
+const GREEN: terminal.Color = terminal.Color.Ansi { idx: 2 }
+const RED: terminal.Color = terminal.Color.Ansi { idx: 1 }
+const BLUE: terminal.Color = terminal.Color.Ansi { idx: 4 }
+const PINK: terminal.Color = terminal.Color.Ansi { idx: 5 }
+const CYAN: terminal.Color = terminal.Color.Ansi { idx: 6 }
+const GRAY: terminal.Color = terminal.Color.Ansi { idx: 8 }
+const PLAIN: terminal.Color = terminal.Color.Default
+const FAINT: terminal.Style = terminal.Style { fg: GRAY, bg: PLAIN, attr: terminal.ATTR_DIM }
+
+/// In the order they show.
+@derive(Copy, Eq, Ord)
+priv enum Group { Running, Waiting, Finished }
+
+/// The jobs that finished last come first in their group.
+pub fn sort_lines(mut lines: Vec<Line>) {
+    lines.sort_by { a, b =>
+        a.group().cmp(b.group()).then(b.ended_at().cmp(a.ended_at())).then(a.order.id.cmp(b.order.id))
+    }
+}
+
+pub fn Dashboard.selected(d: Dashboard) -> u64 {
+    d.snapshot.overview.jobs.find_index { line => d.picked == .Some(line.order.id) } ?? 0
+}
+
+priv fn Line.group(line: Line) -> Group {
+    match line.phase() {
+        .Running { .. } | .Stopping => .Running,
+        .Waiting => .Waiting,
+        .Done { .. } => .Finished,
+    }
+}
+
+priv fn Line.ended_at(line: Line) -> u64 { if line.phase() is .Done { at, .. } { at } else { 0 } }
+
+pub fn paint(mut g: terminal.Grid, d: Dashboard, now: u64) {
+    terminal.clear(mut g)
+    let cols = g.cols
+    let rows = g.rows
+    if cols < FEWEST_COLS || rows < FEWEST_ROWS {
+        write(mut g, 0, 0, cols, "Needs a window of $FEWEST_COLS by $FEWEST_ROWS", PLAIN)
+        return
+    }
+    let tall = rows >= 30
+    let top: u64 = if tall { 11 } else { 8 }
+    let bottom: u64 = if tall { std.num.max(9, rows / 4) } else { 5 }
+    let split = if cols >= PLENTY_OF_COLS { std.num.min(cols * 3 / 5, cols - 40) } else { cols }
+    paint_memory(mut g, terminal.rect(0, 0, split, top), d.snapshot)
+    if split < cols {
+        let queues = std.num.min(d.snapshot.queues.len() + 3, top - 3)
+        paint_cpu(mut g, terminal.rect(split, 0, cols - split, top - queues), d.snapshot)
+        paint_queues(mut g, terminal.rect(split, top - queues, cols - split, queues), d.snapshot, now)
+    }
+    paint_jobs(mut g, terminal.rect(0, top, cols, rows - top - bottom), d, now)
+    paint_output(mut g, terminal.rect(0, rows - bottom, cols, bottom), d, now)
+}
+
+priv fn paint_memory(mut g: terminal.Grid, area: ui.tokens.Area, s: Snapshot) {
+    let memory = s.overview.memory
+    // Without room for its own panel, the CPU goes here.
+    let cpu = if g.cols < PLENTY_OF_COLS { "cpu ${s.overview.cpu}%  " } else { "" }
+    let note = "$cpu${size_text(memory.used)} of ${size_text(memory.total)}"
+    let (x, y, w, h) = panel(mut g, area, "memory", note, CYAN)
+    let graph = h - 1
+    let marks: Vec<(u64, str, terminal.Color)> = []
+    let warm: u64 = 100
+    let hot: u64 = 100
+    if s.limits is .Some(limits) {
+        warm = limits.start_below
+        hot = limits.reap_above
+        marks = [(warm, "starts jobs below $warm% ", PINK), (hot, "stops jobs above $hot% ", RED)]
+    }
+    for (percent, _, _) in marks {
+        terminal.fill_rect(mut g, terminal.rect(x, y + graph_row(percent, graph), w, 1), std.text.Char('┄'), FAINT)
+    }
+    let values = [Bar { value: sample.memory, base: sample.jobs } for sample in s.samples]
+    paint_graph(mut g, terminal.rect(x, y, w, graph), values, warm, hot)
+    // On the left, so they don't cover the latest readings.
+    let end = x
+    for i in 0..marks.len() {
+        let (percent, text, color) = marks[i]
+        let row = graph_row(percent, graph)
+        // Two limits close together share a row.
+        if i > 0 && row != graph_row(marks[i - 1].0, graph) { end = x }
+        end = write(mut g, end, y + row, x + w - end, text, color)
+    }
+    write(mut g, x, y + graph, 1, "■", BLUE)
+    let at = write(mut g, x + 2, y + graph, w, "chonk's jobs ${size_text(s.jobs_memory)}", PLAIN) + 3
+    write(mut g, at, y + graph, 1, "■", heat(memory.percent(), warm, hot))
+    write(mut g, at + 2, y + graph, w, "the rest ${size_text(memory.used - s.jobs_memory)}", PLAIN)
+    write_right(mut g, x + w, y + graph, " ${memory.percent()}%", heat(memory.percent(), warm, hot))
+    // Each column holds two samples.
+    let shown = span_text(w * 2 * SAMPLE_EVERY)
+    let _ = label(mut g, area.x.to_u64() + 1, y + h, "last $shown", CYAN, GRAY)
+}
+
+priv fn paint_cpu(mut g: terminal.Grid, area: ui.tokens.Area, s: Snapshot) {
+    let (x, y, w, h) = panel(mut g, area, "cpu", "${s.overview.cpu}%", PINK)
+    let values = [Bar { value: sample.cpu, base: 0 } for sample in s.samples]
+    // A busy CPU only keeps jobs from starting, so it never gets the color of jobs being stopped.
+    let warm = if s.limits is .Some(limits) { limits.hold_above } else { 100 }
+    paint_graph(mut g, terminal.rect(x, y, w, h), values, warm, 101)
+}
+
+priv fn paint_queues(mut g: terminal.Grid, area: ui.tokens.Area, s: Snapshot, now: u64) {
+    let room = area.h.to_u64() - 3
+    let hidden = s.queues.len().saturating_sub(room)
+    let (x, y, w, h) = panel(mut g, area, "queues", if hidden > 0 { "$hidden more" } else { "" }, BLUE)
+    for i in 0..s.queues.len() - hidden {
+        let queue = s.queues[i]
+        let running: u64 = 0
+        let waiting: u64 = 0
+        for line in s.overview.jobs {
+            if line.order.wanted.queue != queue.name { continue }
+            if line.group() == .Running { running += 1 }
+            if line.group() == .Waiting { waiting += 1 }
+        }
+        let count = if queue.max_jobs is .Some(max) { "$running of $max running" } else { "$running running" }
+        write_bold(mut g, x, y + i, w - 28, queue.name, PLAIN)
+        write(mut g, x + w - 27, y + i, 16, count, PLAIN)
+        write_right(mut g, x + w, y + i, " $waiting waiting", if waiting > 0 { PINK } else { GRAY })
+    }
+    let _ = write(mut g, x, y + h - 1, w, s.what_is_next(now), GRAY)
+}
+
+priv fn Snapshot.what_is_next(s: Snapshot, now: u64) -> str {
+    let .Some(id) = s.first_in_line else { return "nothing waits" }
+    for line in s.overview.jobs {
+        if line.order.id == id && line.waiting_for is .Some(why) { return "next $id: ${why.brief(line.expected, now)}" }
+    }
+    "next $id"
+}
+
+/// Text starts at these columns, except at `time` and `end`, where numbers end.
+priv struct Columns {
+    start: u64, project: u64, project_w: u64, command: u64, command_w: u64,
+    /// Left out when there's little room.
+    queue: Option<u64>
+    queue_w: u64, time: u64, doing: u64, doing_w: u64, end: u64
+}
+
+priv fn job_columns(x: u64, w: u64, with_queue: bool) -> Columns {
+    let extra = w.saturating_sub(100) / 8
+    let project = x + 9
+    let command = project + 10 + extra + 1
+    let doing = x + w - 26 - extra
+    let time = doing - 2
+    let queue = time - 15 - extra
+    Columns {
+        start: x, project, project_w: 10 + extra, command,
+        command_w: if with_queue { queue - command - 1 } else { time - 8 - command },
+        queue: if with_queue { .Some(queue) } else { .None },
+        queue_w: 8 + extra, time, doing, doing_w: 26 + extra, end: x + w,
+    }
+}
+
+priv fn paint_jobs(mut g: terminal.Grid, area: ui.tokens.Area, d: Dashboard, now: u64) {
+    let overview = d.snapshot.overview
+    let lines = overview.jobs
+    let running = lines.filter { line => line.group() == .Running }
+    let waiting = lines.filter({ line => line.group() == .Waiting }).len()
+    let paused = if overview.paused { "paused  " } else { "" }
+    let (x, y, w, h) = panel(mut g, area, "jobs", "$paused${running.len()} running  $waiting waiting", RED)
+    let c = job_columns(x, w, g.cols >= PLENTY_OF_COLS)
+    write_right(mut g, c.project - 1, y, "Job", GRAY)
+    write(mut g, c.project, y, c.project_w, "Project", GRAY)
+    write(mut g, c.command, y, c.command_w, "Command", GRAY)
+    if c.queue is .Some(queue) { write(mut g, queue, y, c.queue_w, "Queue", GRAY) }
+    write_right(mut g, c.time, y, "Time", GRAY)
+    write(mut g, c.doing, y, c.doing_w, "Memory", GRAY)
+    if lines.is_empty() { write(mut g, x, y + 1, w, "No jobs yet", GRAY) }
+
+    // At least 1 GB, so jobs that use next to nothing don't show full meters.
+    let biggest: u64 = 1 << 30
+    for line in running { biggest = std.num.max(biggest, std.num.max(line.used, line.expected ?? 0)) }
+    let selected = d.selected()
+    let visible = h - 1
+    let skip = (selected + 1).saturating_sub(visible)
+    for i in skip..std.num.min(lines.len(), skip + visible) {
+        let line = lines[i]
+        let row = y + 1 + i - skip
+        paint_job(mut g, row, c, line, d.projects.lookup(line.order.id) ?? "", biggest, now)
+        if i == selected { highlight(mut g, row, x - 1, x + w + 1) }
+    }
+}
+
+/// `biggest` is the memory that fills a whole meter.
+priv fn paint_job(mut g: terminal.Grid, row: u64, c: Columns, line: Line, project: str, biggest: u64, now: u64) {
+    let phase = line.phase()
+    let done = phase is .Done { .. }
+    let color = if done { GRAY } else { PLAIN }
+    let (icon, icon_color) = match phase {
+        .Running { .. } => ("●", GREEN),
+        .Stopping => ("●", RED),
+        .Waiting => ("○", GRAY),
+        .Done { end, .. } => if (end == .Exited { code: 0 }) { ("✓", GRAY) } else { ("✗", RED) },
+    }
+    let wanted = line.order.wanted
+    write(mut g, c.start, row, 1, icon, icon_color)
+    write_right(mut g, c.project - 1, row, "${line.order.id}", color)
+    write(mut g, c.project, row, c.project_w, project, if done { GRAY } else { CYAN })
+    write(mut g, c.command, row, c.command_w, short_command(wanted.command), color)
+    if c.queue is .Some(queue) {
+        write(mut g, queue, row, c.queue_w, if wanted.alone { "alone" } else { wanted.queue }, GRAY)
+    }
+    write_right(mut g, c.time, row, span_text(line.took(now)), color)
+    let doing = match phase {
+        .Running { .. } => return paint_meter(mut g, row, c, line.used, biggest),
+        .Stopping => "stopping",
+        .Waiting => if line.waiting_for is .Some(why) { why.brief(line.expected, now) } else { "starting" },
+        .Done { at, end, .. } => "${end_text(end)}, ${span_text(now.saturating_sub(at))} ago",
+    }
+    let _ = write(mut g, c.doing, row, c.doing_w, doing, icon_color)
+}
+
+priv fn paint_meter(mut g: terminal.Grid, row: u64, c: Columns, used: u64, biggest: u64) {
+    let width = c.doing_w - 8
+    // Rounded up, so a small job shows too.
+    let full = (used * width + biggest - 1) / biggest
+    terminal.fill_rect(mut g, terminal.rect(c.doing, row, width, 1), std.text.Char('■'), FAINT)
+    terminal.fill_rect(mut g, terminal.rect(c.doing, row, full, 1), std.text.Char('■'), terminal.style_fg(BLUE))
+    write_right(mut g, c.end, row, size_text(used), PLAIN)
+}
+
+priv fn paint_output(mut g: terminal.Grid, area: ui.tokens.Area, d: Dashboard, now: u64) {
+    let lines = d.snapshot.overview.jobs
+    let title = if lines.is_empty() { "output" } else { "output of ${lines[d.selected()].order.id}" }
+    let (x, y, w, h) = panel(mut g, area, title, "", GRAY)
+    let edge = y + h
+    let at = label(mut g, 1, edge, "↑↓ select", GRAY, PLAIN)
+    at = label(mut g, at + 1, edge, "q quit", GRAY, PLAIN)
+    let problem = if d.trouble.is_some() { d.trouble } else { d.snapshot.overview.problem }
+    if problem is .Some(text) { write(mut g, at + 1, edge, area.w.to_u64() - at - 3, " $text ", RED) }
+    if lines.is_empty() { return }
+    if d.output.is_empty() {
+        let line = lines[d.selected()]
+        let text = if line.waiting_for is .Some(why) {
+            "Not started: ${why.text(now)}"
+        } else {
+            match line.phase() {
+                .Done { end: .NotStarted { why }, .. } => "Not started: $why",
+                .Done { .. } => "No output",
+                _ => "No output yet",
+            }
+        }
+        write(mut g, x, y, w, text, GRAY)
+    }
+    let skip = d.output.len().saturating_sub(h)
+    for i in skip..d.output.len() { write(mut g, x, y + i - skip, w, d.output[i], GRAY) }
+}
+
+/// Leaves out the folders of the program and of full paths, which would take up all the room.
+priv fn short_command(command: Vec<str>) -> str {
+    let words: Vec<str> = []
+    for word in std.text.split_whitespace(std.text.join(command, " ")) {
+        let path = word.starts_with("/") || words.is_empty()
+        let name = std.path.file_name(word) catch { std.NotFound => word.clone() }
+        words.push(if path { name } else { word.clone() })
+    }
+    std.text.join(words, " ")
+}
+
+@derive(Copy)
+priv struct Bar { value: u64, base: u64 }
+
+/// The row, from the top, that a graph `rows` high reaches at `percent`.
+priv fn graph_row(percent: u64, rows: u64) -> u64 { rows - 1 - std.num.min(percent * rows / 100, rows - 1) }
+
+/// Two bars per column, the latest at the right edge.
+priv fn paint_graph(mut g: terminal.Grid, area: ui.tokens.Area, bars: Vec<Bar>, warm: u64, hot: u64) {
+    let (x, y, w, h) = (area.x.to_u64(), area.y.to_u64(), area.w.to_u64(), area.h.to_u64())
+    let shown = std.num.min(bars.len(), w * 2)
+    let from = bars.len() - shown
+    for col in 0..w {
+        for row in 0..h {
+            let dots: u8 = 0
+            let base: u64 = 0
+            for side in 0..2u64 {
+                let slot = col * 2 + side
+                if slot < w * 2 - shown { continue }
+                let bar = bars[from + slot - (w * 2 - shown)]
+                base = std.num.max(base, bar.base)
+                // Rounded up, so anything above zero shows.
+                let height = (bar.value * h * 4 + 99) / 100
+                for dot in 0..4u64 {
+                    if height > row * 4 + dot { dots = dots | (1u8 << ((3 - dot) * 2 + side).to_u8()) }
+                }
+            }
+            if dots == 0 { continue }
+            let percent = (row * 100 + 50) / h
+            let color = if percent < base { BLUE } else { heat(percent, warm, hot) }
+            let glyph = std.text.Char(terminal.braille_char(dots))
+            terminal.put_char(mut g, x + col, y + h - 1 - row, glyph, terminal.style_fg(color))
+        }
+    }
+}
+
+priv fn heat(percent: u64, warm: u64, hot: u64) -> terminal.Color {
+    if percent >= hot { RED } else if percent >= warm { PINK } else if percent >= warm / 2 { CYAN } else { GREEN }
+}
+
+/// Draws a box, and returns where there's room in it: column, row, width and height.
+priv fn panel(mut g: terminal.Grid, area: ui.tokens.Area, title: str, note: str, color: terminal.Color) -> (u64, u64, u64, u64) {
+    terminal.draw_box(mut g, area, .Rounded, frame(color))
+    let (x, y, w, h) = (area.x.to_u64(), area.y.to_u64(), area.w.to_u64(), area.h.to_u64())
+    write(mut g, x + 2, y, 1, "┐", color)
+    let end = write_bold(mut g, x + 3, y, w, title, PLAIN)
+    write(mut g, end, y, 1, "┌", color)
+    if note != "" {
+        let from = x + w - std.text.str_width(note) - 4
+        write(mut g, from, y, 1, "┐", color)
+        write(mut g, from + 1, y, w, note, GRAY)
+        write(mut g, x + w - 3, y, 1, "┌", color)
+    }
+    (x + 2, y + 1, w - 4, h - 2)
+}
+
+priv fn frame(color: terminal.Color) -> terminal.Style {
+    terminal.style_full(color, PLAIN, terminal.ATTR_DIM)
+}
+
+/// Text set into the bottom edge of a box. Returns the column after it.
+priv fn label(mut g: terminal.Grid, x: u64, y: u64, text: str, edge: terminal.Color, color: terminal.Color) -> u64 {
+    write(mut g, x + 1, y, 1, "┘", edge)
+    let end = write(mut g, x + 2, y, g.cols, text, color)
+    write(mut g, end, y, 1, "└", edge)
+    end + 1
+}
+
+/// A theme's normal text color may not show on black, so that text turns bright white. And black may be the background
+/// anyway, so there's a bar on the left too.
+priv fn highlight(mut g: terminal.Grid, row: u64, from: u64, to: u64) {
+    write(mut g, from, row, 1, "▌", PLAIN)
+    for x in from..to {
+        let style = terminal.cell_style(g, x, row)
+        style.bg = terminal.Color.Ansi { idx: 0 }
+        if style.fg == PLAIN { style.fg = terminal.Color.Ansi { idx: 15 } }
+        style.attr = terminal.attr_with(style.attr, terminal.ATTR_BOLD)
+        terminal.put_grapheme(mut g, x, row, terminal.cell_text(g, x, row), style)
+    }
+}
+
+priv fn write(mut g: terminal.Grid, x: u64, y: u64, width: u64, text: str, color: terminal.Color) -> u64 {
+    write_styled(mut g, x, y, width, text, terminal.style_fg(color))
+}
+
+priv fn write_bold(mut g: terminal.Grid, x: u64, y: u64, width: u64, text: str, color: terminal.Color) -> u64 {
+    write_styled(mut g, x, y, width, text, terminal.style_full(color, PLAIN, terminal.ATTR_BOLD))
+}
+
+priv fn write_right(mut g: terminal.Grid, end: u64, y: u64, text: str, color: terminal.Color) {
+    let width = std.text.str_width(text)
+    let _ = write(mut g, end - std.num.min(width, end), y, width, text, color)
+}
+
+/// Text from a job could hold codes that mess up the terminal, so those come out here.
+priv fn write_styled(mut g: terminal.Grid, x: u64, y: u64, width: u64, text: str, style: terminal.Style) -> u64 {
+    terminal.put_str_fit(mut g, x, y, width, terminal.sanitize(text), style, .Right)
+}

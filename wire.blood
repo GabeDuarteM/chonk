@@ -1,6 +1,6 @@
 namespace chonk
 
-pub const VERSION: str = "0.1.2"
+pub const VERSION: str = "0.1.3"
 
 /// The one part of a message that every version can read, so it has to stay in all of them.
 @derive(std.Json)
@@ -24,6 +24,7 @@ pub enum Request {
     /// `env` holds `KEY=VALUE` entries, apart from the rest because it never goes to disk.
     Submit { wanted: Wanted, env: Vec<str> }
     Status { job: Option<u64> }
+    Snapshot
     Cancel { job: u64 }
     Pause { on: bool }
 }
@@ -33,6 +34,7 @@ pub enum Request {
 pub enum Response {
     Submitted { job: u64 }
     Status(Overview)
+    Snapshot(Snapshot)
     Ok
     Refused { why: str }
     /// The daemon is older than the caller. It has just stopped, so the caller can start its own.
@@ -57,6 +59,31 @@ pub struct Line {
     pub expected: Option<u64>
     pub waiting_for: Option<Hold>
 }
+
+/// What `chonk top` shows.
+@derive(std.Json)
+pub struct Snapshot {
+    pub overview: Overview
+    /// `.None` as long as the daemon has no good config.
+    pub limits: Option<Limits>
+    pub queues: Vec<QueueLimit>
+    pub first_in_line: Option<u64>
+    pub jobs_memory: u64
+    /// How full the machine was, oldest first, one every `SAMPLE_EVERY`.
+    pub samples: Vec<Sample>
+}
+
+@derive(Copy, std.Json)
+pub struct Limits { pub start_below: u64, pub reap_above: u64, pub hold_above: u64 }
+
+@derive(std.Json)
+pub struct QueueLimit { pub name: str, pub max_jobs: Option<u64> }
+
+pub const SAMPLE_EVERY: u64 = 5 * SECOND
+
+/// `jobs` is the share of the memory that chonk's own jobs use.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Sample { pub memory: u64, pub jobs: u64, pub cpu: u64 }
 
 const LINE_FEED: u8 = 10
 /// A command's whole environment fits in this with plenty to spare.

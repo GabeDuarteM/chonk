@@ -24,22 +24,23 @@ pub fn History.learn(mut h: History, key: str, peak: u64, finished: bool, now: u
     h.seen.push(Seen { key: key.clone(), peak: std.num.max(peak, known), at: now })
 }
 
-/// Every worktree of a Git repository counts as the same project.
 pub fn command_key(dir: str, command: Vec<str>) -> str needs { std.sys.Fs } {
+    let (project, inside) = find_project(dir)
+    let words = std.text.join(command, " ")
+    "$project\n$inside\n$words"
+}
+
+/// The Git repository that `dir` is in, and where in there. Every worktree of a repository counts as the same project,
+/// and outside of one, each folder is its own.
+pub fn find_project(dir: str) -> (str, str) needs { std.sys.Fs } {
     let root = dir.clone()
     loop {
         let marker = std.path.join(root, ".git")
         if std.sys.Fs.exists(marker) ?? false {
-            let project = main_repository(marker) ?? root.clone()
-            let inside = std.path.relative(root, dir)
-            let words = std.text.join(command, " ")
-            return "$project\n$inside\n$words"
+            return (main_repository(marker) ?? root.clone(), std.path.relative(root, dir))
         }
         let up = std.path.parent(root) ?? ""
-        if up == "" || up == root {
-            let words = std.text.join(command, " ")
-            return "$dir\n\n$words"
-        }
+        if up == "" || up == root { return (dir.clone(), "") }
         root = up
     }
 }

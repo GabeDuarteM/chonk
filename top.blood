@@ -1,0 +1,128 @@
+namespace chonk
+
+const REFRESH_NS: u64 = 1000000000
+/// Short, because the keys don't work while it asks. Starting a daemon that went away can take longer.
+const REFRESH_PATIENCE_NS: u64 = 1000000000
+/// In bytes, plenty for one screen of output.
+const LOG_END: u64 = 32768
+
+pub fn top(home: Home)
+    needs {
+        Machine, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.os.Libc, std.sys.Poll,
+        std.sys.Stdio, terminal.HostSys, std.os.ExitCleanup
+    }
+    fails { ClientError }
+{
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
+        fail .Refused { why: "`chonk top` needs a terminal, `chonk status` prints the same as text" }
+    }
+    let first = snapshot(ask(home, .Snapshot)?)?
+    let d = Dashboard { snapshot: first.clone(), trouble: .None, projects: Map.new(), picked: .None, output: [] }
+    d.update(first)
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    defer { let _ = terminal.Host.close(move host) }
+    let size = host.size()
+    let screen = terminal.Screen.from_caps(terminal.caps_from_env(), .Dark, size.ws_col, size.ws_row)
+    let refresh_at = host.now() + REFRESH_NS
+    let input: [u8; 256] = [0u8; 256]
+    loop {
+        let jobs = d.snapshot.overview.jobs
+        d.output = if jobs.is_empty() { [] } else { last_lines(home, jobs[d.selected()].order.id) }
+        paint(mut screen.grid, d, wall_ms())
+        screen.dirty = true
+        let bytes = screen.present(0)
+        if !host.show(mut screen, bytes) { return }
+
+        let read = host.read(screen.wait_deadline(refresh_at), mut input)
+        if read < 0 { return }
+        screen.keys_from_host(host)
+        loop {
+            match screen.read_event(input[0..read.to_u64()]) {
+                .None => break,
+                .Key { code, mods, .. } => if !d.press(code, mods) { return },
+                _ => {}
+            }
+        }
+        if host.now() >= refresh_at {
+            d.refresh(home)?
+            refresh_at = host.now() + REFRESH_NS
+        }
+    }
+}
+
+priv fn snapshot(answer: Response) -> Snapshot fails { ClientError } {
+    let .Snapshot(s) = answer else { fail .Refused { why: "the daemon gave an answer that doesn't fit" } }
+    s.clone()
+}
+
+priv fn Dashboard.refresh(mut d: Dashboard, home: Home)
+    needs {
+        Machine, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.os.Libc, std.sys.Poll
+    } fails { ClientError }
+{
+    // Asking a stuck daemon also starts another one, which ends right away.
+    while Machine.collect_child().is_some() {}
+    let answer = ask_within(home, .Snapshot, REFRESH_PATIENCE_NS) catch {
+        ClientError.NoDaemon { .. } => {
+            d.trouble = .Some("chonk's daemon doesn't answer, so this may be old")
+            return
+        }
+        ClientError.Refused { why } => fail ClientError.Refused { why },
+    }
+    d.trouble = .None
+    d.update(snapshot(answer)?)
+}
+
+priv fn Dashboard.update(mut d: Dashboard, s: Snapshot) needs { std.sys.Fs } {
+    d.snapshot = s.clone()
+    sort_lines(mut d.snapshot.overview.jobs)
+    for line in s.overview.jobs {
+        // Looked up only once, because a finished job's worktree may be deleted while the job still shows.
+        if d.projects.contains(line.order.id) { continue }
+        let (project, _) = find_project(line.order.wanted.dir)
+        d.projects.insert(line.order.id, std.path.file_name(project) ?? project.clone())
+    }
+}
+
+/// Returns false when it's time to quit.
+pub fn Dashboard.press(mut d: Dashboard, code: u32, mods: u8) -> bool {
+    if code == 'q' || code == terminal.KEY_ESCAPE { return false }
+    if code == 'c' && (mods & terminal.MOD_CTRL) != 0 { return false }
+    let jobs = d.snapshot.overview.jobs
+    if jobs.is_empty() { return true }
+    let at = d.selected()
+    let to = if code == terminal.KEY_UP || code == 'k' {
+        at.saturating_sub(1)
+    } else if code == terminal.KEY_DOWN || code == 'j' {
+        std.num.min(at + 1, jobs.len() - 1)
+    } else {
+        return true
+    }
+    d.picked = .Some(jobs[to].order.id)
+    true
+}
+
+priv fn last_lines(home: Home, id: u64) -> Vec<str> needs { std.sys.Fs } {
+    let raw = std.bytes.Bytes.new()
+    try {
+        let log = std.sys.Fs.open(log_path(home.job(id)), .Read)?
+        defer std.sys.Fs.close_quiet(move log)
+        let from = std.sys.Fs.size(log)?.saturating_sub(LOG_END)
+        let _ = std.sys.Fs.read_at(log, from, LOG_END, mut raw)?
+    } catch { std.sys.IoError { .. } => return [] }
+    plain_lines(raw)
+}
+
+/// Drops colors, and keeps only the last state of a line that redraws itself, like a progress bar.
+pub fn plain_lines(raw: std.bytes.Bytes) -> Vec<str> {
+    let text = std.bytes.Bytes.new()
+    let pending = ansi.Pending.None
+    ansi.strip_into(raw, mut pending, .All, mut text)
+    let lines: Vec<str> = []
+    for line in std.text.lines(std.text.from_utf8_lossy(text)) {
+        let whole = std.text.trim_end(line)
+        let start = std.text.rfind(whole, "\r") catch { std.NotFound => { lines.push(whole); continue } }
+        lines.push(whole[start + 1..].clone())
+    }
+    lines
+}

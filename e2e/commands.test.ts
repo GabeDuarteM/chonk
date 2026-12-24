@@ -36,6 +36,21 @@ describe('being told what to do', { concurrency: true }, () => {
     await Promise.all([stop('polite', ':'), stop('stubborn', 'trap "" TERM')])
   })
 
+  sandboxTest('status shows the jobs that finished last, even one that started long ago', async (box) => {
+    const go = join(box.root, 'go')
+    const long = await box.start(...untilFile(go))
+    await box.isPhase(long.job, 'Running')
+    for (let i = 0; i < 10; i++) {
+      box.chonk('run', '-q', 'light', '--', 'true')
+    }
+    writeFileSync(go, '')
+    await long.done
+    const shown = () => box.status().jobs.map((line) => line.order.id)
+    await until('it shows as the latest', () => shown().length === 10 && shown().at(-1) === long.job)
+    process.kill(box.daemonPid(), 'SIGKILL')
+    assert.equal(shown().at(-1), long.job)
+  })
+
   sandboxTest('starts nothing while paused', async (box) => {
     box.chonk('pause')
     const run = await box.start('--', 'echo', 'ran')

@@ -13,6 +13,14 @@ pub fn Pool.percent(p: Pool) -> u64 { if p.total == 0 { 0 } else { p.used * 100 
 @derive(Eq, Show)
 pub struct Reading { pub pools: Vec<Pool>, pub cpu: u64 }
 
+pub fn Reading.fullest(r: Reading) -> Pool {
+    let fullest = Pool { used: 0, total: 0 }
+    for p in r.pools {
+        if p.percent() >= fullest.percent() { fullest = p }
+    }
+    fullest
+}
+
 pub struct MemoryRules {
     pub cgroup: Option<str>
     pub limit: Option<u64>
@@ -87,7 +95,7 @@ pub enum Hold {
     MemoryHigh
     Settling
     CpuBusy
-    WarmingUp
+    WarmingUp { job: u64, until: u64 }
     TooBig
     BackingOff { until: u64 }
     QueueFull

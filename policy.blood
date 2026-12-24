@@ -173,8 +173,11 @@ priv fn find_hold(
     if skips || entry.job.alone {
         return .None
     }
-    if line.any({ e => !e.skips_line() && is_warming_up(e.job, config.start.warmup, now) }) {
-        return .Some(.WarmingUp)
+    let warming = line.filter { e => !e.skips_line() && is_warming_up(e.job, config.start.warmup, now) }
+    if !warming.is_empty() {
+        warming.sort_by { a, b => started_at(b.job).cmp(started_at(a.job)) }
+        let last = warming[0].job
+        return .Some(.WarmingUp { job: last.id, until: started_at(last) + config.start.warmup })
     }
     // Without this, a job that's too big or a machine that's always busy could keep the line waiting forever.
     if idle {

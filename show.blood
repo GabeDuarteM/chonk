@@ -22,17 +22,14 @@ pub fn status_text(overview: Overview, now: u64) -> str {
 }
 
 priv fn row(line: Line, now: u64) -> Vec<str> {
-    let (state, since, until) = match line.progress {
-        .None => ("starting", line.order.submitted, now),
-        .Some(p) => match p.phase {
-            .Waiting => ("waiting", line.order.submitted, now),
-            .Running { since } => ("running", since, now),
-            .Stopping => ("stopping", line.order.submitted, now),
-            .Done { started, at, end } => (end_text(end), started ?? at, at),
-        },
+    let phase = line.phase()
+    let state = match phase {
+        .Waiting => if line.progress.is_none() { "starting" } else { "waiting" },
+        .Running { .. } => "running",
+        .Stopping => "stopping",
+        .Done { end, .. } => end_text(end),
     }
-    let running = line.progress is .Some(Progress { phase: .Running { .. }, .. })
-    let memory = if running {
+    let memory = if phase is .Running { .. } {
         size_text(line.used)
     } else if line.expected is .Some(e) {
         "~${size_text(e)}"
@@ -41,11 +38,21 @@ priv fn row(line: Line, now: u64) -> Vec<str> {
     }
     let command = std.text.join(line.order.wanted.command, " ").replace("\n", " ")
     if line.waiting_for is .Some(why) { command.push("  (${why.text(now)})") }
-    let time = span_text(until.saturating_sub(since))
-    ["${line.order.id}", line.order.wanted.queue.clone(), state.clone(), time, memory, command]
+    ["${line.order.id}", line.order.wanted.queue.clone(), state.clone(), span_text(line.took(now)), memory, command]
 }
 
-priv fn end_text(end: End) -> str {
+pub fn Line.phase(line: Line) -> Phase { if line.progress is .Some(p) { p.phase.clone() } else { .Waiting } }
+
+pub fn Line.took(line: Line, now: u64) -> u64 {
+    let (since, until) = match line.phase() {
+        .Running { since } => (since, now),
+        .Done { started, at, .. } => (started ?? at, at),
+        .Waiting | .Stopping => (line.order.submitted, now),
+    }
+    until.saturating_sub(since)
+}
+
+pub fn end_text(end: End) -> str {
     match end {
         .Exited { code } => if code == 0 { "ok" } else { "failed ($code)" },
         .Killed { signal } => "killed ($signal)",
@@ -82,7 +89,7 @@ pub fn Hold.text(h: Hold, now: u64) -> str {
         .MemoryHigh => "memory is too full",
         .Settling => "memory was just too full, waiting for it to calm down",
         .CpuBusy => "the CPU is busy",
-        .WarmingUp => "seeing how much memory the last job needs",
+        .WarmingUp { job, .. } => "seeing how much memory job $job needs",
         .TooBig => "not enough free memory for this job yet",
         .BackingOff { until } => {
             let left = span_text(until - std.num.min(now, until))
@@ -92,6 +99,22 @@ pub fn Hold.text(h: Hold, now: u64) -> str {
         .BehindEarlier => "an earlier job goes first",
         .WaitingToBeAlone => "waiting for the other jobs to finish, since it runs alone",
         .OtherRunsAlone => "another job needs to run alone",
+    }
+}
+
+/// Like `Hold.text`, but short enough for a column in `chonk top`.
+pub fn Hold.brief(h: Hold, expected: Option<u64>, now: u64) -> str {
+    match h {
+        .Paused => "paused",
+        .ConfigBroken => "the config has a mistake",
+        .MemoryUnknown => "can't read the memory",
+        .Settling => "memory was just too full",
+        .WarmingUp { job, until } => "measuring $job, ${span_text(until.saturating_sub(now))} left",
+        .TooBig => if expected is .Some(size) { "needs ${size_text(size)}" } else { "not enough free memory" },
+        .BackingOff { until } => "trying again in ${span_text(until.saturating_sub(now))}",
+        .WaitingToBeAlone => "waits to run alone",
+        .OtherRunsAlone => "another job runs alone",
+        .MemoryHigh | .CpuBusy | .QueueFull | .BehindEarlier => h.text(now),
     }
 }
 

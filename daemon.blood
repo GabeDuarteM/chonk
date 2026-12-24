@@ -11,6 +11,7 @@ const KEEPER_PATIENCE: u64 = MINUTE
 const CALLER_PATIENCE_NS: u64 = 1000000000
 const SHOWN_FINISHED: u64 = 10
 const NOTICEABLE_CPU: u64 = 20
+const KEPT_SAMPLES: u64 = HOUR / SAMPLE_EVERY
 
 @derive(Copy)
 priv struct Told { stage: Stage, at: u64 }
@@ -44,6 +45,10 @@ priv struct Daemon {
     /// `.None` when the last look failed.
     reading: Option<Reading>
     waits: Vec<Wait>
+    /// The jobs that finished last, the latest at the end.
+    finished: Vec<u64>
+    samples: Vec<Sample>
+    sampled_at: u64
     paused: bool
     looked_at: u64
     cleaned_at: u64
@@ -114,20 +119,36 @@ priv fn Daemon.open(home: Home) -> Daemon
         trend: Trend.new(),
         reading: .None,
         waits: [],
+        finished: [],
+        samples: [],
+        sampled_at: 0,
         paused: std.sys.Fs.exists(home.file("paused"))?,
         looked_at: 0,
         cleaned_at: 0,
     }
+    let ended: Vec<(u64, u64)> = []
     for id in job_ids(home)? {
         d.history.next_id = std.num.max(d.history.next_id, id + 1)
         let folder = home.job(id)
         let .Some(order) = load_order(folder) else { continue }
         d.tickets.insert(order.wanted.ticket.clone(), id)
         let progress = load_progress(folder)
-        let done = if progress is .Some(p) { p.phase is .Done { .. } } else { false }
-        if !done { d.jobs.push(Active.new(order, folder, progress)) }
+        if progress is .Some(Progress { phase: .Done { at, .. }, .. }) {
+            ended.push((at, id))
+        } else {
+            d.jobs.push(Active.new(order, folder, progress))
+        }
     }
+    d.remember_finished(mut ended)
     d
+}
+
+/// Takes when each job ended, and its id.
+priv fn Daemon.remember_finished(mut d: Daemon, mut ended: Vec<(u64, u64)>) {
+    if ended.is_empty() { return }
+    ended.sort()
+    for (_, id) in ended { d.finished.push(id) }
+    d.finished = d.finished.slice(d.finished.len().saturating_sub(SHOWN_FINISHED), d.finished.len())
 }
 
 priv fn Active.new(order: Order, folder: str, progress: Option<Progress>) -> Active needs { std.sys.Fs } {
@@ -161,7 +182,7 @@ priv fn Daemon.tick(mut d: Daemon, now: u64) needs { Machine, std.sys.Fs } {
         d.reload_config()
     }
     let .Some(config) = d.config else {
-        d.waits = [Wait { id: j.order.id, why: .ConfigBroken } for j in d.jobs]
+        d.hold_all(.ConfigBroken, now)
         return
     }
     if look { d.look(config.memory) }
@@ -171,10 +192,13 @@ priv fn Daemon.tick(mut d: Daemon, now: u64) needs { Machine, std.sys.Fs } {
     }
     let jobs = d.jobs_for_policy(now)
     let .Some(reading) = d.reading else {
-        d.waits = [Wait { id: j.id, why: .MemoryUnknown } for j in jobs]
+        d.hold_all(.MemoryUnknown, now)
         return
     }
-    if look { d.trend.observe(config, jobs, reading, now) }
+    if look {
+        d.trend.observe(config, jobs, reading, now)
+        d.sample(reading, now)
+    }
     let plan = plan(config, jobs, reading, d.trend, d.paused, now)
     for j in mut d.jobs {
         if plan.start.contains(j.order.id) {
@@ -193,9 +217,13 @@ priv fn Daemon.tick(mut d: Daemon, now: u64) needs { Machine, std.sys.Fs } {
     d.waits = plan.waiting
 }
 
+priv fn Daemon.hold_all(mut d: Daemon, why: Hold, now: u64) {
+    d.waits = [Wait { id: j.order.id, why } for j in d.jobs if j.stage(now) == .Waiting]
+}
+
 priv fn Daemon.catch_up(mut d: Daemon, now: u64) -> bool needs { Machine, std.sys.Fs } {
     let changed = false
-    let finished: Vec<u64> = []
+    let ended: Vec<(u64, u64)> = []
     for j in mut d.jobs {
         let progress = j.read_progress(now)
         if progress == j.progress { continue }
@@ -211,12 +239,13 @@ priv fn Daemon.catch_up(mut d: Daemon, now: u64) -> bool needs { Machine, std.sy
             j.cancel_soon = false
             j.tell(CANCEL, .Stopping, now)
         }
-        if j.progress is .Some(Progress { phase: .Done { end, started, .. }, .. }) {
+        if j.progress is .Some(Progress { phase: .Done { end, started, at }, .. }) {
             if started.is_some() { d.history.learn(j.key, j.peak, end == .Exited { code: 0 }, now) }
-            finished.push(j.order.id)
+            ended.push((at, j.order.id))
         }
     }
-    if !finished.is_empty() { d.jobs.retain { j => !finished.contains(j.order.id) } }
+    d.jobs.retain { j => !ended.any({ e => e.1 == j.order.id }) }
+    d.remember_finished(mut ended)
     if changed { d.save_history() ?? () }
     changed
 }
@@ -262,6 +291,21 @@ priv fn Daemon.look(mut d: Daemon, rules: MemoryRules) needs { Machine } {
         if j.progress is .Some(p) { j.used = used.lookup(p.keeper.pid) ?? 0 }
         j.peak = std.num.max(j.peak, j.used)
     }
+}
+
+priv fn Daemon.sample(mut d: Daemon, reading: Reading, now: u64) {
+    if now < d.sampled_at + SAMPLE_EVERY && now >= d.sampled_at { return }
+    d.sampled_at = now
+    let memory = reading.fullest()
+    let jobs = Pool { used: d.jobs_memory(memory), total: memory.total }
+    d.samples.push(Sample { memory: memory.percent(), jobs: jobs.percent(), cpu: reading.cpu })
+    if d.samples.len() > KEPT_SAMPLES { d.samples = d.samples.slice(1, d.samples.len()) }
+}
+
+priv fn Daemon.jobs_memory(d: Daemon, memory: Pool) -> u64 {
+    let used: u64 = 0
+    for j in d.jobs { used = used.saturating_add(j.used) }
+    std.num.min(used, memory.used)
 }
 
 priv fn Active.stage(j: Active, now: u64) -> Stage {
@@ -383,6 +427,7 @@ priv fn Daemon.obey(mut d: Daemon, request: Request) -> Response
     match request {
         .Submit { wanted, env } => d.submit(wanted, env)?,
         .Status { job } => .Status(d.overview(job)?),
+        .Snapshot => .Snapshot(d.snapshot()?),
         .Cancel { job } => d.cancel(job),
         .Pause { on } => {
             let marker = d.home.file("paused")
@@ -439,11 +484,8 @@ priv fn Daemon.overview(d: Daemon, only: Option<u64>) -> Overview
 {
     let now = wall_ms()
     let lines: Vec<Line> = []
-    let active = [j.order.id for j in d.jobs]
     if only.is_none() {
-        let finished = [id for id in job_ids(d.home)? if !active.contains(id)]
-        let skip = finished.len() - std.num.min(finished.len(), SHOWN_FINISHED)
-        for id in finished.slice(skip, finished.len()) {
+        for id in d.finished {
             let folder = d.home.job(id)
             if load_order(folder) is .Some(order) {
                 let progress = load_progress(folder)
@@ -462,13 +504,29 @@ priv fn Daemon.overview(d: Daemon, only: Option<u64>) -> Overview
             waiting_for: why,
         })
     }
-    let fullest = Pool { used: 0, total: 0 }
     let reading = d.reading ?? Reading { pools: [], cpu: 0 }
-    for p in reading.pools {
-        if p.percent() >= fullest.percent() { fullest = p }
-    }
     Overview {
-        jobs: lines, memory: fullest, cpu: reading.cpu, paused: d.paused,
+        jobs: lines, memory: reading.fullest(), cpu: reading.cpu, paused: d.paused,
         problem: d.problem.clone(),
+    }
+}
+
+priv fn Daemon.snapshot(d: Daemon) -> Snapshot needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let limits: Option<Limits> = .None
+    let queues: Vec<QueueLimit> = []
+    if d.config is .Some(config) {
+        limits = .Some(Limits {
+            start_below: config.memory.start_below, reap_above: config.memory.reap_above,
+            hold_above: config.cpu.hold_above,
+        })
+        queues = [QueueLimit { name: q.name.clone(), max_jobs: q.max_jobs } for q in config.queues]
+    }
+    let overview = d.overview(.None)?
+    let jobs_memory = d.jobs_memory(overview.memory)
+    // A job that waits for its own queue or its next try holds up nobody, so others go first.
+    let next = d.waits.find_index { w => !(w.why is .QueueFull | .BackingOff { .. }) } ?? 0
+    Snapshot {
+        overview, limits, queues, jobs_memory, samples: d.samples.clone(),
+        first_in_line: if d.waits.is_empty() { .None } else { .Some(d.waits[next].id) },
     }
 }

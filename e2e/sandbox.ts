@@ -80,6 +80,22 @@ const createSandbox = () => {
 
   const start = (...args: string[]) => startIn('.', ...args)
 
+  /** `chonk top` refuses to run without a terminal, so `script` gives it one. */
+  const startTop = () => {
+    const child = spawn('script', ['-qec', `stty rows 40 cols 120; exec ${program} top`, '/dev/null'], {
+      env: { ...process.env, ...env, TERM: 'xterm-256color' },
+    })
+    children.push(child)
+    let screen = ''
+    child.stdout.on('data', (data) => (screen += data))
+    const quit = async () => {
+      child.stdin.write('q')
+      await until('it quits', () => child.exitCode !== null)
+      return child.exitCode
+    }
+    return { screen: () => screen, quit }
+  }
+
   const status = (): Overview => JSON.parse(chonk('status', '--json').stdout)
   const progress = (job: number): Progress => {
     return JSON.parse(readFileSync(join(root, `state/chonk/jobs/${job}/progress.json`), 'utf8'))
@@ -117,7 +133,7 @@ const createSandbox = () => {
     rmSync(root, { recursive: true, force: true })
   }
 
-  return { root, chonk, chonkIn, start, startIn, status, progress, phase, ending, isPhase, setMemory, fillMemory, setRules, setWritable, daemonPid, close }
+  return { root, chonk, chonkIn, start, startTop, startIn, status, progress, phase, ending, isPhase, setMemory, fillMemory, setRules, setWritable, daemonPid, close }
 }
 
 export const until = async (what: string, check: () => boolean) => {

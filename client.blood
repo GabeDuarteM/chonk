@@ -15,7 +15,15 @@ const ASK_WHY_EVERY_NS: u64 = 2000000000
 
 pub fn ask(home: Home, request: Request) -> Response
     needs {
-        Machine, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll
+        Machine, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.os.Libc, std.sys.Poll
+    } fails { ClientError }
+{
+    ask_within(home, request, DAEMON_PATIENCE_NS)?
+}
+
+pub fn ask_within(home: Home, request: Request, patience_ns: u64) -> Response
+    needs {
+        Machine, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.os.Libc, std.sys.Poll
     } fails { ClientError }
 {
     let socket = home.file("socket")
@@ -23,11 +31,21 @@ pub fn ask(home: Home, request: Request) -> Response
         fail .Refused { why: "$socket is too long for a socket, so set XDG_STATE_HOME to a shorter folder" }
     }
     let message = std.json.encode(Envelope { version: VERSION, request: request.clone() })
-    let deadline = std.sys.Clock.now() + DAEMON_PATIENCE_NS
+    let deadline = std.sys.Clock.now() + patience_ns
+    let reply_patience = std.num.min(patience_ns, REPLY_PATIENCE_NS)
     let launched_at: Option<u64> = .None
     let last = "it didn't answer"
     while std.sys.Clock.now() < deadline {
-        let answer = exchange(home, message) catch { std.sys.IoError { .. } => .None }
+        let answer = exchange(home, message, reply_patience) catch {
+            std.sys.IoError { kind, .. } => {
+                // There is a daemon, it just has too many callers, so another one wouldn't help.
+                if kind == .WouldBlock {
+                    std.sys.Clock.sleep(std.time.millis(TRY_AGAIN_MS))
+                    continue
+                }
+                .None
+            }
+        }
         match answer {
             .Some(.Refused { why }) => fail .Refused { why: why.clone() },
             .Some(.Outdated) => launched_at = .None,
@@ -49,13 +67,19 @@ pub fn ask(home: Home, request: Request) -> Response
 
 pub fn in_job() -> bool needs { std.sys.Env } { std.sys.Env.var("CHONK_JOB").is_some() }
 
-priv fn exchange(home: Home, message: str) -> Option<Response>
-    needs { std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll } fails { std.sys.IoError }
+priv fn exchange(home: Home, message: str, patience_ns: u64) -> Option<Response>
+    needs { std.sys.Clock, std.sys.Net, std.os.Libc, std.sys.Poll } fails { std.sys.IoError }
 {
-    let socket = std.sys.Unix.connect(home.file("socket"))?
+    // The usual connect waits for as long as a stuck daemon has too many callers.
+    let socket = std.os.unix_connect_nonblocking(home.file("socket")) catch {
+        std.os.Errno { code } => {
+            if code == std.os.EAGAIN { fail std.sys.IoError { kind: .WouldBlock, path: "" } }
+            return .None
+        }
+    }
     defer std.sys.Net.close_quiet(move socket)
-    send_line(socket, message, REPLY_PATIENCE_NS)?
-    let line = receive_line(socket, REPLY_PATIENCE_NS)?
+    send_line(socket, message, patience_ns)?
+    let line = receive_line(socket, patience_ns)?
     try { .Some(std.json.decode<Response>(line)?) } catch { std.json.Bad { .. } => .Some(.Outdated) }
 }
 
@@ -69,7 +93,7 @@ priv fn launch_daemon(home: Home) needs { Machine, std.sys.Fs, std.sys.Process }
 
 pub fn follow(home: Home, id: u64) -> u8
     needs {
-        Machine, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Stdio
+        Machine, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.os.Libc, std.sys.Poll, std.sys.Stdio
     }
     fails { ClientError, std.sys.IoError }
 {
@@ -101,7 +125,9 @@ pub fn follow(home: Home, id: u64) -> u8
         if now >= asked_at + ASK_WHY_EVERY_NS {
             asked_at = now
             let why = waiting_for(home, id) catch { e => if running || e is .Refused { .. } { .None } else { fail e } }
-            if why != told && why is .Some(hold) {
+            // Many jobs can warm up while this one waits, and that's not news every time.
+            let same = why == told || (why is .Some(.WarmingUp { .. }) && told is .Some(.WarmingUp { .. }))
+            if !same && why is .Some(hold) {
                 std.sys.Stdio.eprintln("chonk: job $id is waiting: ${hold.text(wall_ms())}")
             }
             told = why
@@ -112,7 +138,7 @@ pub fn follow(home: Home, id: u64) -> u8
 
 priv fn waiting_for(home: Home, id: u64) -> Option<Hold>
     needs {
-        Machine, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll
+        Machine, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.os.Libc, std.sys.Poll
     } fails { ClientError }
 {
     let .Status(overview) = ask(home, .Status { job: .Some(id) })? else { return .None }
