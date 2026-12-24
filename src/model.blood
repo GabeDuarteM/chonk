@@ -85,6 +85,8 @@ pub struct Job {
     pub alone: bool
     pub expected: Option<u64>
     pub used: u64
+    /// None of its processes are there, whatever the disk says. Without any memory in use they may still be swapped out.
+    pub empty: bool
     pub reaps: u64
     pub reaped_at: u64
 }
@@ -116,8 +118,10 @@ pub service Machine {
     /// The session `pid` is in, or `.None` when it's gone. A process stays in its parent's session unless it leaves on
     /// purpose, to keep running on its own.
     fn session(pid: u32) -> Option<u32>
-    /// The memory the processes under each of `pids` use.
+    /// The memory the processes under each of `pids` use. One without any isn't in the answer.
     fn memory_under(pids: Vec<u32>) -> Map<u32, u64>
+    /// Keeps this program itself in memory, or it may have to come from a slow disk first when memory is full.
+    fn stay_in_memory()
     /// Makes orphans among this process's descendants its own children, so none of them can slip away.
     fn adopt_orphans() fails { std.sys.IoError }
     /// Every process that has `entry` in its environment, except this one.

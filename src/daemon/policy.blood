@@ -12,11 +12,16 @@ pub struct Trend {
     priv calm_since: Option<u64>
     /// Since when none of our jobs run, which is how long the CPU reading has been about the rest of the machine.
     priv quiet_since: Option<u64>
+    /// Since when there's a job that's stopping and still has processes.
+    priv stopping_since: Option<u64>
     priv settling: bool
 }
 
 pub fn Trend.new() -> Trend {
-    Trend { over_since: .None, critical_since: .None, calm_since: .None, quiet_since: .None, settling: false }
+    Trend {
+        over_since: .None, critical_since: .None, calm_since: .None, quiet_since: .None, stopping_since: .None,
+        settling: false,
+    }
 }
 
 /// A job is being reaped, so memory gets a new chance to go down, and then has to stay down for a while.
@@ -32,7 +37,11 @@ pub fn Trend.started(mut t: Trend, config: Config, queue: str) {
 /// Takes in a new reading, and how the jobs are doing.
 pub fn Trend.observe(mut t: Trend, config: Config, jobs: Vec<Job>, reading: Reading, now: u64) {
     let memory = config.memory
-    let stopping = jobs.any { job => job.stage == .Stopping }
+    // One without any processes is gone, even when its keeper is still waiting for the disk to say so.
+    t.stopping_since = since(t.stopping_since, jobs.any { job => job.stage == .Stopping && !job.empty }, now)
+    // The keeper kills everything within that time. What's left waits for a slow disk and can't be killed until
+    // the disk answers, and another job may have to stop before that.
+    let stopping = t.stopping_since.is_some() && !has_lasted(t.stopping_since, 2 * config.reap.grace, now)
     let busy = jobs.any { job => job.stage != .Waiting && !find_queue(config, job.queue).background }
     t.quiet_since = since(t.quiet_since, !busy, now)
     t.over_since = since(t.over_since, !stopping && is_over(reading, memory.reap_above), now)
@@ -63,10 +72,7 @@ pub fn plan(config: Config, jobs: Vec<Job>, reading: Reading, trend: Trend, paus
             .then(a.job.id.cmp(b.job.id))
     }
 
-    let reap_now = has_lasted(trend.over_since, config.memory.reap_after, now)
-        || has_lasted(trend.critical_since, config.memory.critical_after, now)
-    let reap: Option<u64> = if reap_now { pick_reap(config.reap, line) } else { .None }
-
+    let reap = find_reap(config, jobs, trend, now)
     if paused {
         let waiting = [Wait { id: e.job.id, why: .Paused } for e in line if e.job.stage == .Waiting]
         return Plan { start: [], reap, waiting }
@@ -192,8 +198,8 @@ priv fn Entry.is_passing(e: Entry, rules: StartRules, now: u64) -> bool {
     }
 }
 
-priv fn Entry.is_protected(e: Entry, rules: ReapRules) -> bool {
-    e.job.protected || e.queue.protected || e.job.reaps >= rules.protect_after
+priv fn is_protected(config: Config, job: Job) -> bool {
+    job.protected || find_queue(config, job.queue).protected || job.reaps >= config.reap.protect_after
 }
 
 priv fn find_hold(
@@ -317,16 +323,21 @@ priv fn fits(line: Vec<Entry>, size: u64, reading: Reading, percent: u64) -> boo
     reading.pools.all { pool => pool.used.saturating_add(growth) <= share(pool, percent) }
 }
 
-/// The newest job that may be reaped. The oldest one never is, so there's always a job that gets to finish.
-priv fn pick_reap(rules: ReapRules, line: Vec<Entry>) -> Option<u64> {
-    let running = line.filter { e => e.is_running() }
-    running.sort_by { a, b => started_at(a.job).cmp(started_at(b.job)).then(a.job.id.cmp(b.job.id)) }
-    let oldest = running.find_index { e => !e.queue.background }
+/// The newest job that may be reaped, when memory was full for long enough. The oldest one never is, so there's always
+/// a job that gets to finish.
+pub fn find_reap(config: Config, jobs: Vec<Job>, trend: Trend, now: u64) -> Option<u64> {
+    let reap_now = has_lasted(trend.over_since, config.memory.reap_after, now)
+        || has_lasted(trend.critical_since, config.memory.critical_after, now)
+    if !reap_now { return .None }
+    let running = jobs.filter { job => job.stage is .Running { .. } }
+    running.sort_by { a, b => started_at(a).cmp(started_at(b)).then(a.id.cmp(b.id)) }
+    // An empty one is done, with a disk too full or too slow to say so.
+    let oldest = running.find_index { job => !find_queue(config, job.queue).background && !job.empty }
     let pick: Option<u64> = .None
     for i in 0..running.len() {
-        // One that uses nothing frees nothing. It may be stopped already, with a disk too full to say so.
-        if oldest != .Some(i) && !running[i].is_protected(rules) && running[i].job.used > 0 {
-            pick = .Some(running[i].job.id)
+        // One that uses nothing frees nothing.
+        if oldest != .Some(i) && !is_protected(config, running[i]) && running[i].used > 0 {
+            pick = .Some(running[i].id)
         }
     }
     pick

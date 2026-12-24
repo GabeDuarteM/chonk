@@ -208,7 +208,7 @@ test "descendants come after their parents, with the memory only they can give b
         assert Machine.descendants(50) == [9, 7]
         assert Machine.descendants(7) == []
         let used = Machine.memory_under([60, 50, 1234])
-        assert [used.lookup(pid) for pid in [60u32, 50, 1234]] == [.Some(300 * KIB), .Some(33 * KIB), .Some(0)]
+        assert [used.lookup(pid) for pid in [60u32, 50, 1234]] == [.Some(300 * KIB), .Some(33 * KIB), .None]
     }
 }
 

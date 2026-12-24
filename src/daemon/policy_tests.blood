@@ -45,6 +45,7 @@ priv fn queued(id: u64, queue: str) -> Job {
         alone: false,
         expected: .Some(100),
         used: 0,
+        empty: false,
         reaps: 0,
         reaped_at: 0,
     }
@@ -566,9 +567,16 @@ test "memory has to stay high for a while before a job is reaped" {
         [
             Look { at: 0, used: 950, stopping: false, reaps: false },
             Look { at: 10, used: 950, stopping: true, reaps: false },
-            Look { at: 100, used: 950, stopping: true, reaps: false },
-            Look { at: 101, used: 950, stopping: false, reaps: false },
-            Look { at: 111, used: 950, stopping: false, reaps: true },
+            Look { at: 18, used: 950, stopping: true, reaps: false },
+            Look { at: 19, used: 950, stopping: false, reaps: false },
+            Look { at: 29, used: 950, stopping: false, reaps: true },
+        ],
+        // But not forever.
+        [
+            Look { at: 0, used: 950, stopping: true, reaps: false },
+            Look { at: 20, used: 950, stopping: true, reaps: false },
+            Look { at: 29, used: 950, stopping: true, reaps: false },
+            Look { at: 30, used: 950, stopping: true, reaps: true },
         ],
     ]
     let jobs: Vec<Job> = [started(1, "main", HOUR), started(2, "main", MINUTE)]
@@ -596,6 +604,16 @@ test "the newest job that may be reaped goes" {
         },
         ReapCase { name: "started together", jobs: [old.clone(), started(2, "main", HOUR)], want: .Some(2) },
         ReapCase { name: "only the oldest", jobs: [old.clone(), queued(2, "main")], want: .None },
+        ReapCase {
+            name: "the oldest is swapped out",
+            jobs: [Job { used: 0, ..old.clone() }, started(2, "main", MINUTE)],
+            want: .Some(2),
+        },
+        ReapCase {
+            name: "only the oldest that's still there",
+            jobs: [Job { used: 0, empty: true, ..old.clone() }, started(2, "main", MINUTE)],
+            want: .None,
+        },
         ReapCase {
             name: "protected",
             jobs: [

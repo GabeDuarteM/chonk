@@ -1,0 +1,53 @@
+/// Watches the memory while the daemon waits for the disk. A machine that runs out of memory often has a slow disk too,
+/// and then even a small write can take very long. The stand-in runs next to the daemon and only reads what Linux keeps in
+/// memory, so it can still stop a job.
+namespace chonk
+
+const STAND_IN_AFTER: u64 = 3 * SECOND
+
+pub struct Held { pub job: Job, pub keeper: Process }
+
+/// What the daemon knew when it last looked, and what the stand-in did since.
+pub struct Handover {
+    /// When the daemon last looked, which tells whether it's stuck.
+    pub at: u64
+    pub config: Option<Config>
+    pub held: Vec<Held>
+    pub trend: Trend
+    pub stopped: Vec<u64>
+}
+
+pub fn Handover.new() -> Handover {
+    Handover { at: 0, config: .None, held: [], trend: Trend.new(), stopped: [] }
+}
+
+/// `daemon` is the thread to stand in for.
+pub fn stand_in(handover: std.sync.Mutex<Handover>, daemon: u64) needs { Machine, std.sys.Clock, std.tasks.Tasks } {
+    // Without room for another thread, Blood runs this on the daemon's own, and it would never get to its work.
+    if std.perf.thread_id() == daemon { return }
+    loop {
+        std.tasks.sleep(std.time.millis(1000)) catch { std.tasks.Cancelled { .. } => return }
+        handover.with { mut h => h.watch(wall_ms()) }
+    }
+}
+
+priv fn Handover.watch(mut h: Handover, now: u64) needs { Machine } {
+    let .Some(config) = h.config else { return }
+    if now < h.at + STAND_IN_AFTER { return }
+    let reading = Machine.read(config.memory) catch { std.sys.IoError { .. } => return }
+    let used = Machine.memory_under([held.keeper.pid for held in h.held])
+    for held in mut h.held {
+        held.job.used = used.lookup(held.keeper.pid) ?? 0
+        held.job.empty = !used.contains(held.keeper.pid)
+    }
+    let jobs = [held.job.clone() for held in h.held]
+    h.trend.observe(config, jobs, reading, now)
+    let reap = find_reap(config, jobs, h.trend, now)
+    for held in mut h.held {
+        if reap != .Some(held.job.id) || !held.keeper.is_alive() { continue }
+        Machine.send(held.keeper.pid, REAP.number())
+        held.job.stage = .Stopping
+        h.trend.reaped()
+        h.stopped.push(held.job.id)
+    }
+}

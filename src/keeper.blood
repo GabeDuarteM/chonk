@@ -13,9 +13,10 @@ pub const SIGKILL: i32 = 9
 const SIGCONT: i32 = 18
 
 pub fn keep(folder: str, grace: u64)
-    needs { Machine, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { std.sys.IoError }
+    needs { Machine, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError }
 {
     let me = std.sys.Process.pid()
+    Machine.stay_in_memory()
     Machine.adopt_orphans()?
     let watcher = std.sys.Signals.open([.Usr1, .Usr2, .Quit, .Term, .Hup, .Int])?
     defer { std.sys.Signals.close(move watcher) ?? () }
@@ -47,30 +48,38 @@ pub fn keep(folder: str, grace: u64)
                 return
             }
         }
-        progress.main = .Some(Process.of(main))
-        save_progress(folder, progress) ?? ()
-
-        match watch(main, watcher)? {
-            .Ended(end) => {
-                // What it left running still takes up room, so the job isn't done until that's gone too.
-                let at = wall_ms()
-                let _ = stop_all(me, main, watcher, grace, .Some(end.clone()))?
-                progress.enter(folder, .Done { started: .Some(since), at, end })?
-            }
-            .Stop(asked) => {
-                // Stopping can't wait for a full disk, because it's what frees the memory.
-                progress.phase = .Stopping
-                save_progress(folder, progress) ?? ()
-                if stop_all(me, main, watcher, grace, asked)? is .Some(end) {
-                    progress.enter(folder, .Done { started: .Some(since), at: wall_ms(), end })?
-                } else {
-                    progress.main = .None
-                    progress.reaps += 1
-                    progress.reaped_at = wall_ms()
-                    progress.enter(folder, .Waiting)?
+        let running = Progress { main: .Some(Process.of(main)), ..progress.clone() }
+        let stopping = Progress { phase: .Stopping, ..running.clone() }
+        // Stopping the job is what frees the memory, so it can't wait for a disk that's full or slow.
+        let next = scope {
+            let saving_start = fork { save_progress(folder, running) ?? () }
+            defer saving_start.join_ok()
+            match watch(main, watcher)? {
+                .Ended(end) => {
+                    // What it left running still takes up room, so the job isn't done until that's gone too.
+                    let at = wall_ms()
+                    let _ = stop_all(me, main, watcher, grace, .Some(end.clone()))?
+                    Phase.Done { started: .Some(since), at, end }
+                }
+                .Stop(asked) => {
+                    let saving_stop = fork { save_progress(folder, stopping) ?? () }
+                    defer saving_stop.join_ok()
+                    if stop_all(me, main, watcher, grace, asked)? is .Some(end) {
+                        Phase.Done { started: .Some(since), at: wall_ms(), end }
+                    } else {
+                        Phase.Waiting
+                    }
                 }
             }
         }
+        if next == .Waiting {
+            progress.main = .None
+            progress.reaps += 1
+            progress.reaped_at = wall_ms()
+        } else {
+            progress.main = running.main
+        }
+        progress.enter(folder, next)?
     }
 }
 
