@@ -1,0 +1,158 @@
+namespace chonk
+
+test "a job outlives the daemon, and so does one that was still waiting" {
+    provide { Real } {
+        let box = Sandbox.new()?
+        box.env.push("CHONK_TEST_WAITING=still here")
+        let running = box.start_running(box.until_file("go", 7))?
+        box.fill_memory()?
+        let waiting = box.start(["--", "sh", "-c", "echo $$CHONK_TEST_WAITING"])?
+        until("the second one waits") { => box.is_waiting(waiting.job) }
+
+        Machine.send(box.daemon(), SIGKILL)
+        box.write("go", "")?
+        assert running.wait() == 7
+        box.set_memory(20)?
+        assert waiting.wait() == 0
+        assert box.read(waiting.out) == "still here\n"
+    }
+}
+
+test "a job outlives whoever asked for it, and wait picks it up" {
+    provide { Real } {
+        let box = Sandbox.new()?
+        let run = box.start(box.until_file("go", 9))?
+        until("it started") { => box.read(run.out).contains("started") }
+        Machine.send(run.pid, SIGKILL)
+        assert run.wait() == 137
+        box.write("go", "")?
+        let waited = box.chonk(["wait", "${run.job}"])?
+        assert waited.stdout == "started\nended\n"
+        assert code(waited) == 9
+        assert box.chonk(["logs", "${run.job}"])?.stdout == "started\nended\n"
+    }
+}
+
+/// `script` has to end once its folder is gone, because a job without its environment can't be found to clean it up.
+fn check_nothing_stays(script: str)
+    needs { Machine, LinuxSys, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.test.Asserts }
+    fails { std.sys.IoError }
+{
+    let box = Sandbox.new()?
+    let run = box.start_in(box.root, ["--", "sh", "-c", script.clone()])?
+    box.until_saved(run)
+    box.kill_keeper(run.job)
+    assert run.wait() == 75
+    assert box.read(run.err).contains("interrupted")
+    until("nothing of it is left") { => !is_alive(pid_in(box.read(run.out))) }
+}
+
+test "a job without its keeper counts as interrupted, and a program it left behind goes too" {
+    provide { Real } {
+        check_nothing_stays("(setsid sleep 30 & echo $$!); while [ -e memory ]; do sleep 0.05; done")?
+    }
+}
+
+test "a job without its keeper counts as interrupted, also when it cleared its environment" {
+    provide { Real } {
+        check_nothing_stays("exec env -i /bin/sh -c 'echo $$$$; while [ -e memory ]; do sleep 0.05; done'")?
+    }
+}
+
+test "a full disk doesn't keep a job from being stopped" {
+    provide { Real } {
+        let box = Sandbox.new()?
+        let oldest = box.start_running(box.until_file("go", 0))?
+        let middle = box.start_running(box.until_file("go", 0))?
+        let newest = box.start(["--", "sh", "-c", "echo $$$$; until [ -e ${box.file("go")} ]; do sleep 0.05; done"])?
+        box.until_saved(newest)
+        box.set_writable(newest.job, false)?
+        box.set_memory(95)?
+        until("it was stopped") { => !is_alive(pid_in(box.read(newest.out))) }
+        until("the next one was stopped too") { => box.reaps(middle.job) == 1 }
+
+        box.set_memory(20)?
+        box.write("go", "")?
+        box.set_writable(newest.job, true)?
+        assert oldest.wait() == 0
+        assert middle.wait() == 0
+        assert newest.wait() == 0
+        assert box.reaps(newest.job) == 1
+    }
+}
+
+test "a job that was cancelled while the disk was full never starts" {
+    provide { Real } {
+        let box = Sandbox.new()?
+        let _ = box.chonk(["pause"])?
+        let run = box.start(["--", "echo", "ran"])?
+        until("it waits") { => box.is_waiting(run.job) }
+        box.set_writable(run.job, false)?
+        let _ = box.chonk(["resume"])?
+        // Long enough for the daemon to tell it to start.
+        nap(1000)
+        assert code(box.chonk(["cancel", "${run.job}"])?) == 0
+        box.set_writable(run.job, true)?
+        assert run.wait() == 130
+        assert box.read(run.out) == ""
+    }
+}
+
+test "a daemon that starts with a broken config starts nothing until it's fixed" {
+    provide { Real } {
+        let box = Sandbox.new()?
+        box.fill_memory()?
+        let run = box.start(["--", "echo", "ran"])?
+        until("it waits") { => box.is_waiting(run.job) }
+        box.set_rules([("memory.start_below", "'lots'")])?
+        Machine.send(box.daemon(), SIGKILL)
+        until("it says why") { => box.read(run.err).contains("config has a mistake") }
+        let refused = box.chonk(["run", "--", "true"])?
+        assert code(refused) == 125
+        assert refused.stderr.contains("start_below")
+        assert box.read(run.out) == ""
+        box.set_rules([])?
+        until("it reads memory again") { => box.read(run.err).contains("memory is too full") }
+        box.set_memory(20)?
+        assert run.wait() == 0
+    }
+}
+
+test "a job whose keeper and daemon are both gone still ends" {
+    provide { Real } {
+        let box = Sandbox.new()?
+        let run = box.start_running(box.until_file("go", 0))?
+        Machine.send(box.daemon(), SIGKILL)
+        box.kill_keeper(run.job)
+        assert run.wait() == 75
+    }
+}
+
+test "a running job shows its output and ends while the daemon is stuck" {
+    provide { Real } {
+        let box = Sandbox.new()?
+        let run = box.start(box.until_file("go", 3))?
+        until("it started") { => box.read(run.out).contains("started") }
+        Machine.send(box.daemon(), std.os.SIGSTOP)
+        // Long enough for the caller to have asked the stuck daemon.
+        nap(3000)
+        box.write("go", "")?
+        assert run.wait() == 3
+        assert box.read(run.out) == "started\nended\n"
+    }
+}
+
+test "a daemon that takes too long to answer doesn't run a job twice" {
+    provide { Real } {
+        let box = Sandbox.new()?
+        let _ = box.chonk(["status"])?
+        Machine.send(box.daemon(), std.os.SIGSTOP)
+        let run = box.launch(".", ["--", "echo", "ran"])?
+        // Longer than a caller waits before it asks again.
+        nap(6000)
+        Machine.send(box.daemon(), std.os.SIGCONT)
+        assert run.wait() == 0
+        assert box.read(run.err).contains("slow to answer")
+        assert box.status()?.jobs.len() == 1
+    }
+}

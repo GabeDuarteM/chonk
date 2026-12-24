@@ -1,0 +1,116 @@
+namespace chonk
+
+test "a command shows its output and ends with its exit code" {
+    provide { Real } {
+        let box = Sandbox.new()?
+        let passed = box.chonk(["run", "--", "sh", "-c", "echo out; echo err >&2"])?
+        assert passed.stdout == "out\nerr\n"
+        assert code(passed) == 0
+        assert code(box.chonk(["run", "--", "sh", "-c", "exit 42"])?) == 42
+        assert code(box.chonk(["run", "--", "sh", "-c", "kill -9 $$$$"])?) == 137
+        assert box.chonk(["run", "--", "echo one | tr o x"])?.stdout == "xne\n"
+    }
+}
+
+test "a command that doesn't exist is named" {
+    provide { Real } {
+        let box = Sandbox.new()?
+        let result = box.chonk(["run", "--", "no-such-command"])?
+        assert code(result) == 127
+        assert result.stderr.contains("no-such-command")
+    }
+}
+
+test "chonk refuses what it can't do, and makes no job" {
+    provide { Real } {
+        let box = Sandbox.new()?
+        let mistakes: Vec<Vec<str>> = [
+            ["run", "echo", "hi"], ["run", "--"], ["run", "-q", "nope", "--", "true"], ["run", "--memory", "lots", "--", "true"],
+        ]
+        for args in mistakes {
+            let result = box.chonk(args)?
+            assert code(result) == 125
+            assert result.stderr.starts_with("chonk: ")
+        }
+        assert box.status()?.jobs.is_empty()
+    }
+}
+
+test "a job gets the caller's folder and environment, and the environment stays off the disk" {
+    provide { Real } {
+        let box = Sandbox.new()?
+        box.env.push("CHONK_TEST_SECRET=pa=ss word")
+        let script = "pwd; echo \"$$CHONK_TEST_SECRET\"; until [ -e ${box.file("go")} ]; do sleep 0.05; done"
+        let run = box.start_in(box.root, ["--", "sh", "-c", script])?
+        until("it printed") { => box.read(run.out).contains("word") }
+        let order = box.read("state/chonk/jobs/${run.job}/order.json")
+        box.write("go", "")?
+        assert run.wait() == 0
+        assert box.read(run.out) == "${box.root}\npa=ss word\n"
+        assert order.contains("until") && !order.contains("pa=ss word")
+    }
+}
+
+test "nobody else can look into chonk's folder" {
+    provide { Real } {
+        let box = Sandbox.new()?
+        std.sys.Fs.make_dir_all(box.home.root)?
+        let _ = box.chonk(["status"])?
+        // 448 is 700 in octal.
+        assert std.sys.Fs.stat(box.home.root)?.mode % 512 == 448
+    }
+}
+
+test "a job that uses chonk itself runs its command right there" {
+    provide { Real } {
+        let box = Sandbox.new()?
+        let chonk = box.program.clone()
+        let result = box.chonk(["run", "--", chonk.clone(), "run", "--alone", "--", "sh", "-c", "echo inner; exit 3"])?
+        assert result.stdout == "inner\n"
+        assert code(result) == 3
+        assert code(box.chonk(["run", "--", chonk, "run", "--", "no-such-command"])?) == 127
+    }
+}
+
+test "text that isn't UTF-8 is never changed quietly" {
+    provide { Real } {
+        let box = Sandbox.new()?
+        let chonk = box.program.clone()
+        let script = "export ODD=\"$$(printf 'a\\377b')\"; $chonk run -- echo \"$$ODD\"; echo $$?; env -u CHONK_JOB $chonk run -- true"
+        let said = box.chonk(["run", "--", "sh", "-c", script])?.stdout
+        assert said.contains("isn't valid UTF-8, and chonk would change it\n125\n")
+        assert said.contains("the job won't get ODD")
+    }
+}
+
+test "a folder with too long a path is refused right away" {
+    provide { Real } {
+        let box = Sandbox.new()?
+        let command = box.command(["status"])
+        command.env = .Some(["XDG_STATE_HOME=/a/very/long/folder/a/very/long/folder/a/very/long/folder/a/very/long/folder/a/very/long/folder"])
+        command.timeout_ns = 3000000000
+        let result = std.sys.Process.run_status(command)?
+        assert code(result) == 125
+        assert result.stderr.contains("XDG_STATE_HOME")
+    }
+}
+
+test "what a job started on its own is asked to stop once the job is done" {
+    provide { Real } {
+        let box = Sandbox.new()?
+        let helper = "trap 'touch ${box.file("asked")}; exit' TERM; while :; do sleep 0.05; done"
+        let script = "setsid sh -c \"$$1\" >/dev/null 2>&1 & sleep 0.2"
+        assert code(box.chonk(["run", "--", "sh", "-c", script, "sh", helper])?) == 0
+        assert std.sys.Fs.exists(box.file("asked"))?
+    }
+}
+
+test "nothing keeps running once a job is done" {
+    provide { Real } {
+        let box = Sandbox.new()?
+        let script = "setsid sh -c \"trap '' TERM; while :; do sleep 0.05; done\" & echo $$!; exec true"
+        let straggler = pid_in(box.chonk(["run", "--", "sh", "-c", script])?.stdout)
+        assert straggler > 0
+        assert !is_alive(straggler)
+    }
+}

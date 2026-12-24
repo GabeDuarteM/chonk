@@ -132,10 +132,15 @@ pub fn spawn_apart(command: std.sys.Command, output: std.sys.Stream) -> u32
         stdin: .Null, stdout: output.clone(), stderr: .MergeStdout,
         own_group: true, reset_sigpipe: true, detached: true,
     })?
+    detach(move child)?
+}
+
+/// Lets a child outlive its handle, and answers its pid.
+pub fn detach(move child: std.sys.IoChild) -> u32 needs { std.sys.Process } fails { std.sys.IoError } {
     match move std.sys.IoChild.detach(move child) {
         .Ok(pid) => pid,
-        .Err(std.sys.IoDetachError { child, error }) => {
-            std.sys.IoChild.abort(move child)
+        .Err(std.sys.IoDetachError { child: attached, error }) => {
+            std.sys.IoChild.abort(move attached)
             fail error
         }
     }

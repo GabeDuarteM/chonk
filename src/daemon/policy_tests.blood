@@ -685,44 +685,44 @@ priv struct Tally { reaps: u64, alone: u64, most_at_once: u64 }
 priv fn FakeJob.is_server(f: FakeJob) -> bool { f.job.queue == "servers" }
 priv fn FakeJob.is_active(f: FakeJob) -> bool { f.job.stage != .Waiting }
 
-priv fn random_job(mut rng: std.rand.Rng, id: u64) -> FakeJob {
+priv fn random_job(mut t: std.Tape, id: u64) -> FakeJob {
     let names = ["main", "main", "urgent", "quick", "quick", "pair", "small", "safe", "gone"]
     let server = id % 15 == 0
     let peak = if server {
-        10 + rng.below(50)
-    } else if rng.below(10) == 0 {
-        700 + rng.below(250)
+        10 + t.pick(50)
+    } else if t.pick(10) == 0 {
+        700 + t.pick(250)
     } else {
-        5 + rng.below(400)
+        5 + t.pick(400)
     }
-    let expected: Option<u64> = match rng.below(3) {
+    let expected: Option<u64> = match t.pick(3) {
         0 => .None,
         1 => .Some(peak),
         _ => .Some(peak / 4),
     }
     FakeJob {
         job: Job {
-            submitted: NOW + rng.below(HOUR),
-            alone: !server && rng.below(10) == 0,
-            protected: rng.below(15) == 0,
+            submitted: NOW + t.pick(HOUR),
+            alone: !server && t.pick(10) == 0,
+            protected: t.pick(15) == 0,
             expected,
-            ..queued(id, if server { "servers" } else { names[rng.below(names.len())] })
+            ..queued(id, if server { "servers" } else { names[t.pick(names.len())] })
         },
-        work: 5 + rng.below(600),
+        work: 5 + t.pick(600),
         done: 0,
         peak,
         cleanup: 0,
     }
 }
 
-priv fn FakeLoad.move_on(mut load: FakeLoad, mut rng: std.rand.Rng, now: u64) {
+priv fn FakeLoad.move_on(mut load: FakeLoad, mut t: std.Tape, now: u64) {
     if now < load.until {
         return
     }
     load.calm = !load.calm
-    load.memory = rng.below(if load.calm { 100 } else { 800 })
-    load.cpu = rng.below(if load.calm { 50 } else { 101 })
-    load.until = now + (3 + rng.below(5)) * MINUTE
+    load.memory = t.pick(if load.calm { 100 } else { 800 })
+    load.cpu = t.pick(if load.calm { 50 } else { 101 })
+    load.until = now + (3 + t.pick(5)) * MINUTE
 }
 
 priv fn FakeJob.live(mut f: FakeJob, now: u64) -> bool {
@@ -746,24 +746,25 @@ priv fn FakeJob.live(mut f: FakeJob, now: u64) -> bool {
     true
 }
 
-priv fn check_reap(label: str, jobs: Vec<FakeJob>, id: u64) needs { std.test.Asserts } {
-    let .Some(target) = jobs.find({ f => f.job.id == id }) else { return std.test.fail_msg("$label: no such job") }
-    let .Running { since } = target.job.stage else { return std.test.fail_msg("$label: reaps an idle job") }
-    let protected = target.job.protected || target.job.queue == "safe" || target.job.reaps >= 3
-    std.test.assert_msg(!protected, "$label: reaps a protected job")
-    std.test.assert_msg(!jobs.any({ f => f.job.stage == .Stopping }), "$label: reaps while another job is stopping")
+/// What's wrong with stopping job `id` now, if anything.
+priv fn find_bad_reap(jobs: Vec<FakeJob>, id: u64) -> Option<str> {
+    let .Some(target) = jobs.find({ f => f.job.id == id }) else { return .Some("reaps a job that isn't there") }
+    let .Running { since } = target.job.stage else { return .Some("reaps an idle job") }
+    if target.job.protected || target.job.queue == "safe" || target.job.reaps >= 3 { return .Some("reaps a protected job") }
+    if jobs.any({ f => f.job.stage == .Stopping }) { return .Some("reaps while another job is stopping") }
     let has_older = jobs.any { f =>
         !f.is_server() && f.job.stage is .Running { since: other } && (other < since || other == since && f.job.id < id)
     }
-    std.test.assert_msg(target.is_server() || has_older, "$label: reaps the oldest job")
+    if target.is_server() || has_older { .None } else { .Some("reaps the oldest job") }
 }
 
-priv fn check_running(label: str, jobs: Vec<FakeJob>, start: Vec<u64>) needs { std.test.Asserts } {
+/// Which rule the running jobs break, if any.
+priv fn find_broken_rule(jobs: Vec<FakeJob>, start: Vec<u64>) -> Option<str> {
     let busy = jobs.count { f => f.is_active() && !f.is_server() }
     let alone = jobs.any { f => f.is_active() && f.job.alone }
-    std.test.assert_msg(!alone || busy == 1, "$label: an alone job has company")
+    if alone && busy > 1 { return .Some("an alone job has company") }
     let pair = jobs.count { f => f.is_active() && f.job.queue == "pair" }
-    std.test.assert_msg(pair <= 2, "$label: too many jobs in pair")
+    if pair > 2 { return .Some("too many jobs in pair") }
 
     let small = jobs.filter { f => f.is_active() && f.job.queue == "small" }
     if small.len() > 1 && small.any({ f => start.contains(f.job.id) }) {
@@ -771,16 +772,17 @@ priv fn check_running(label: str, jobs: Vec<FakeJob>, start: Vec<u64>) needs { s
         for f in small {
             memory += std.num.max(f.job.used, f.job.expected ?? 0)
         }
-        std.test.assert_msg(memory <= 200, "$label: too much memory in small")
+        if memory > 200 { return .Some("too much memory in small") }
     }
+    .None
 }
 
-priv fn simulate(seed: u64, mut tally: Tally) needs { std.test.Asserts } {
+/// Runs random jobs on a busy machine until they're all done, and says what went wrong, if anything.
+priv fn simulate(mut t: std.Tape, mut tally: Tally) -> Option<str> {
     let config = policy_config()
-    let rng = std.rand.seeded(seed)
     let coming: Vec<FakeJob> = []
-    for id in 1..=60 {
-        coming.push(random_job(mut rng, id))
+    for id in 1..=t.uint_span(1, 60) {
+        coming.push(random_job(mut t, id))
     }
     let jobs: Vec<FakeJob> = []
     let load = FakeLoad { memory: 0, cpu: 0, until: 0, calm: false }
@@ -788,14 +790,12 @@ priv fn simulate(seed: u64, mut tally: Tally) needs { std.test.Asserts } {
     let now = NOW
     while !coming.is_empty() || jobs.any({ f => !f.is_server() }) {
         now += SECOND
-        let label = "seed $seed, second ${(now - NOW) / SECOND}"
-        if now > NOW + 48 * HOUR {
-            return std.test.fail_msg("$label: ${jobs.len()} jobs never finished")
-        }
+        if now > NOW + 6 * HOUR { return .Some("${jobs.len()} jobs never finished") }
+        let at = "after ${(now - NOW) / SECOND} seconds:"
 
         jobs.append_cloned(coming.filter { f => f.job.submitted <= now })
         coming.retain { f => f.job.submitted > now }
-        load.move_on(mut rng, now)
+        load.move_on(mut t, now)
         let used = load.memory
         let left: Vec<FakeJob> = []
         for f in move jobs {
@@ -811,14 +811,12 @@ priv fn simulate(seed: u64, mut tally: Tally) needs { std.test.Asserts } {
         trend.observe(config, known, reading, now)
         let p = plan(config, known, reading, trend, false, now)
 
-        if p.reap is .Some(id) {
-            check_reap(label, jobs, id)
-        }
+        if p.reap is .Some(id) && find_bad_reap(jobs, id) is .Some(wrong) { return .Some("$at $wrong") }
         for f in mut jobs {
             let starts = p.start.contains(f.job.id)
             let waits = p.waiting.any { wait => wait.id == f.job.id }
             let planned = if f.is_active() { !starts && !waits } else { starts != waits }
-            std.test.assert_msg(planned, "$label: job ${f.job.id} is planned wrong")
+            if !planned { return .Some("$at job ${f.job.id} is planned wrong") }
             if starts {
                 f.job.stage = .Running { since: now }
                 if f.job.alone {
@@ -827,20 +825,23 @@ priv fn simulate(seed: u64, mut tally: Tally) needs { std.test.Asserts } {
             }
             if p.reap == .Some(f.job.id) {
                 f.job.stage = .Stopping
-                f.cleanup = 1 + rng.below(10)
+                f.cleanup = 1 + t.pick(10)
                 trend.reaped()
                 tally.reaps += 1
             }
         }
-        check_running(label, jobs, p.start)
+        if find_broken_rule(jobs, p.start) is .Some(wrong) { return .Some("$at $wrong") }
         tally.most_at_once = std.num.max(tally.most_at_once, jobs.count { f => f.is_active() })
     }
+    .None
 }
 
 test "random jobs on a busy machine all finish, and no plan breaks a rule" {
     let tally = Tally { reaps: 0, alone: 0, most_at_once: 0 }
-    for seed in 0..20 {
-        simulate(seed, mut tally)
+    verify.property(name: "random jobs", trials: 30, shrink_replays: 20) { mut t =>
+        let wrong = simulate(mut t, mut tally)
+        if wrong is .Some(why) { t.show("wrong", why) }
+        wrong.is_none()
     }
     // Without these, the checks above would have had nothing to look at.
     assert tally.reaps > 20

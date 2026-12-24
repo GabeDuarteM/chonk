@@ -1,5 +1,13 @@
 namespace chonk
 
+test "what versions tell each other when they differ never changes" {
+    let ask = Envelope { version: "0.1.0", request: .Status { job: .None } }
+    assert std.json.encode(ask).starts_with(r#"{"version":"0.1.0","#)
+    assert std.json.decode<Caller>(r#"{"version":"0.1.0","request":"Unknown"}"#)?.version == "0.1.0"
+    assert std.json.encode(Response.Refused { why: "too old" }) == r#"{"Refused":{"why":"too old"}}"#
+    assert std.json.encode(Response.Outdated) == r#""Outdated""#
+}
+
 test "a later version has a higher number" {
     let versions = ["", "0.1.0", "0.1.1", "0.2.0", "0.10.0", "1.0.0"]
     for i in 1..versions.len() { assert version_number(versions[i]) > version_number(versions[i - 1]) }

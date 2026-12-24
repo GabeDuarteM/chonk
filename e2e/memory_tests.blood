@@ -1,0 +1,79 @@
+namespace chonk
+
+test "a job waits while memory is full, says why, and starts when there is room" {
+    provide { Real } {
+        let box = Sandbox.new()?
+        box.fill_memory()?
+        let run = box.start(["--", "echo", "ran"])?
+        until("it says why") { => box.read(run.err).contains("memory is too full") }
+        assert box.read(run.out) == ""
+        box.set_memory(20)?
+        assert run.wait() == 0
+        assert box.read(run.out) == "ran\n"
+    }
+}
+
+test "a full memory stops the newest job with everything it started, and it runs again later" {
+    provide { Real } {
+        let box = Sandbox.new()?
+        let oldest = box.start_running(box.until_file("go", 0))?
+        let helper = "trap '' TERM; while :; do sleep 0.05; done"
+        let newest = box.start(["--", "sh", "-c", "trap '' TERM; setsid sh -c \"$$1\" & echo $$! >> ${box.file("pids")}; echo started; until [ -e ${box.file("go")} ]; do sleep 0.05; done; exit 5", "sh", helper])?
+        until("it started a helper") { => box.read("pids").ends_with("\n") }
+
+        box.set_memory(95)?
+        until("it was stopped") { => box.reaps(newest.job) == 1 }
+        assert !is_alive(pid_in(box.read("pids").split("\n")[0]))
+        assert box.is_running(oldest.job)
+        assert box.reaps(oldest.job) == 0
+
+        box.set_memory(20)?
+        until("it runs again") { => box.is_running(newest.job) }
+        box.write("go", "")?
+        assert newest.wait() == 5
+        assert box.read(newest.out) == "started\nstarted\n"
+        assert box.read(newest.err).contains("was stopped to free memory")
+        assert oldest.wait() == 0
+        assert box.read(oldest.out) == "started\nended\n"
+    }
+}
+
+test "a full memory never stops a protected job" {
+    provide { Real } {
+        let box = Sandbox.new()?
+        let oldest = box.start_running(box.until_file("go", 0))?
+        let middle = box.start_running(box.until_file("go", 0))?
+        let args: Vec<str> = ["--protected"]
+        args.append_cloned(box.until_file("go", 0))
+        let newest = box.start_running(args)?
+
+        box.set_memory(95)?
+        until("the unprotected one was stopped") { => box.reaps(middle.job) == 1 }
+        box.set_memory(20)?
+        box.write("go", "")?
+        assert oldest.wait() == 0
+        assert middle.wait() == 0
+        assert newest.wait() == 0
+        assert box.reaps(newest.job) == 0
+    }
+}
+
+test "what a command needed is remembered in every worktree of a repository" {
+    provide { Real } {
+        let box = Sandbox.new()?
+        std.sys.Fs.make_dir_all(box.file("repository/.git/worktrees/worktree"))?
+        std.sys.Fs.make_dir_all(box.file("worktree"))?
+        box.write("worktree/.git", "gitdir: ${box.file("repository")}/.git/worktrees/worktree\n")?
+        let hold = "text=$$(head -c 200000000 /dev/zero | tr '\\0' a); until [ -e ${box.file("go")} ]; do sleep 0.05; done"
+        let command: Vec<str> = ["--", hold]
+        let first = box.start_in(box.file("repository"), command)?
+        until("chonk saw how much it uses") { =>
+            (try box.line(first.job)) is .Ok(.Some(l)) && l.used > 180000000
+        }
+        box.write("go", "")?
+        assert first.wait() == 0
+        box.fill_memory()?
+        let again = box.start_in(box.file("worktree"), command)?
+        assert box.line(again.job)? is .Some(Line { expected: .Some(bytes), .. }) && bytes > 180000000 && bytes < 600000000
+    }
+}
