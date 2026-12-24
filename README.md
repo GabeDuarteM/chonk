@@ -184,7 +184,9 @@ make e2e     # runs the real program against made-up memory numbers, needs Node 
 
 The end-to-end tests don't put load on your machine. They point chonk at a folder with fake cgroup files.
 
-Everything specific to Linux is behind the `Machine` service in [model.blood](model.blood) and lives in [linux.blood](linux.blood). Another operating system needs its own version of that one file.
+The daemon starts in [daemon.blood](src/daemon.blood), and `src/daemon/` holds what it decides with. What `chonk` prints is in `src/client/`. The process that runs a single job is [keeper.blood](src/keeper.blood).
+
+Everything specific to Linux is behind the `Machine` service in [model.blood](src/model.blood) and lives in [linux.blood](src/linux.blood). Another operating system needs its own version of that one file.
 
 ## License
 
