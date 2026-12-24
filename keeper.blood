@@ -23,7 +23,7 @@ pub fn keep(folder: str, grace: u64)
     let progress = Progress { keeper: Process.of(me), main: .None, phase: .Waiting, reaps: 0, reaped_at: 0 }
     save_progress(folder, progress)?
     // Whatever goes wrong from here on, nothing the job started may be left behind.
-    errdefer { let _ = stop_all(me, watcher, 0, .None) ?? .None }
+    errdefer { let _ = stop_all(me, 0, watcher, 0, .None) ?? .None }
 
     while !(progress.phase is .Done { .. }) {
         if wait_for_start(watcher)? is .Some(end) {
@@ -54,14 +54,14 @@ pub fn keep(folder: str, grace: u64)
             .Ended(end) => {
                 // What it left running still takes up room, so the job isn't done until that's gone too.
                 let at = wall_ms()
-                let _ = stop_all(me, watcher, grace, .Some(end.clone()))?
+                let _ = stop_all(me, main, watcher, grace, .Some(end.clone()))?
                 progress.enter(folder, .Done { started: .Some(since), at, end })?
             }
             .Stop(asked) => {
                 // Stopping can't wait for a full disk, because it's what frees the memory.
                 progress.phase = .Stopping
                 save_progress(folder, progress) ?? ()
-                if stop_all(me, watcher, grace, asked)? is .Some(end) {
+                if stop_all(me, main, watcher, grace, asked)? is .Some(end) {
                     progress.enter(folder, .Done { started: .Some(since), at: wall_ms(), end })?
                 } else {
                     progress.main = .None
@@ -161,27 +161,60 @@ priv fn watch(main: u32, watcher: std.sys.SignalWatcher) -> Watched
     }
 }
 
+/// Stops everything in the session of `main` first. What left that session may be there to clean up after the job, like
+/// a script that removes its container, so it gets a third of `grace` to finish before it's asked to stop too.
+///
 /// A cancel that comes in while a reaped job is stopping wins, so this returns how the job ends after all.
-priv fn stop_all(me: u32, watcher: std.sys.SignalWatcher, grace: u64, asked: Option<End>) -> Option<End>
+priv fn stop_all(me: u32, main: u32, watcher: std.sys.SignalWatcher, grace: u64, asked: Option<End>) -> Option<End>
     needs { Machine, std.sys.Signals, std.sys.Clock } fails { std.sys.IoError }
 {
     let end = asked.clone()
-    let deadline = std.sys.Clock.now() + grace * 1000000
-    for pid in Machine.descendants(me) {
-        Machine.send(pid, SIGTERM)
-        // A paused process only sees the request once it runs again.
-        Machine.send(pid, SIGCONT)
+    let grace_ns = grace * 1000000
+    ask_to_stop(find_left(me, .Some(main)))
+    // The second look is for what a process started right before it was killed.
+    for patience in [grace_ns, LOOK_EVERY_NS] {
+        for pid in wait_out(me, .Some(main), patience, watcher, mut end)? { Machine.send(pid, SIGKILL) }
     }
+    ask_to_stop(wait_out(me, .None, grace_ns / 3, watcher, mut end)?)
+    let left = wait_out(me, .None, grace_ns - grace_ns / 3, watcher, mut end)?
+    while !left.is_empty() {
+        for pid in left { Machine.send(pid, SIGKILL) }
+        left = wait_out(me, .None, LOOK_EVERY_NS, watcher, mut end)?
+    }
+    end
+}
+
+/// Waits up to `patience` until the job's processes are gone, or only those in `session`, and returns the ones left.
+priv fn wait_out(
+    me: u32,
+    session: Option<u32>,
+    patience: u64,
+    watcher: std.sys.SignalWatcher,
+    mut end: Option<End>,
+) -> Vec<u32>
+    needs { Machine, std.sys.Signals, std.sys.Clock } fails { std.sys.IoError }
+{
+    let deadline = std.sys.Clock.now() + patience
     loop {
         while Machine.collect_child().is_some() {}
-        let left = Machine.descendants(me)
-        if left.is_empty() { return end }
-        if std.sys.Clock.now() >= deadline {
-            for pid in left { Machine.send(pid, SIGKILL) }
-        }
+        let left = find_left(me, session)
+        if left.is_empty() || std.sys.Clock.now() >= deadline { return left }
         if std.sys.Signals.wait(watcher, .Some(LOOK_EVERY_NS))? is .Some(signal) {
             if end.is_none() { end = end_from(signal) }
         }
+    }
+}
+
+priv fn find_left(me: u32, session: Option<u32>) -> Vec<u32> needs { Machine } {
+    let all = Machine.descendants(me)
+    if session.is_none() { all } else { all.filter { pid => Machine.session(pid) == session } }
+}
+
+priv fn ask_to_stop(pids: Vec<u32>) needs { Machine } {
+    for pid in pids {
+        Machine.send(pid, SIGTERM)
+        // A paused process only sees the request once it runs again.
+        Machine.send(pid, SIGCONT)
     }
 }
 

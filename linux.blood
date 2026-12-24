@@ -20,7 +20,7 @@ pub extern service LinuxSys {
 priv struct CpuSample { at: u64, busy: u64, total: u64 }
 
 @derive(Copy)
-priv struct ProcessStat { state: u8, parent: u32, started: u64 }
+priv struct ProcessStat { state: u8, parent: u32, session: u32, started: u64 }
 
 pub layer LinuxMachine: Machine needs { std.sys.Fs, std.sys.Clock, std.sys.Process, LinuxSys } {
     let samples: std.sync.Shared<std.sync.Mutex<Vec<CpuSample>>> = std.sync.Shared.new_mutex<Vec<CpuSample>>([])
@@ -40,6 +40,11 @@ pub layer LinuxMachine: Machine needs { std.sys.Fs, std.sys.Clock, std.sys.Proce
     }
 
     fn descendants(pid: u32) -> Vec<u32> { processes_under(children_by_parent(), pid) }
+
+    fn session(pid: u32) -> Option<u32> {
+        let buffer = std.bytes.Bytes.new()
+        .Some(read_stat(pid, mut buffer)?.session)
+    }
 
     fn memory_under(pids: Vec<u32>) -> Map<u32, u64> {
         let children = children_by_parent()
@@ -271,11 +276,13 @@ priv fn parse_stat(text: [u8]) -> Option<ProcessStat> {
     let state = text[at]
     at += 1
     let parent = next_number(text, mut at)?
-    // From the parent, field 4, to the start time, field 22.
-    for _ in 0..17 {
+    let _group = next_number(text, mut at)?
+    let session = next_number(text, mut at)?
+    // From the session, field 6, to the start time, field 22.
+    for _ in 0..15 {
         at = std.bytes.find_byte(text, std.num.min(at + 1, text.len()), text.len(), ' ')
     }
-    .Some(ProcessStat { state, parent: parent.to_u32(), started: next_number(text, mut at)? })
+    .Some(ProcessStat { state, parent: parent.to_u32(), session: session.to_u32(), started: next_number(text, mut at)? })
 }
 
 priv fn all_pids() -> Vec<u32> needs { std.sys.Fs } {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe } from 'node:test'
 import { isAlive, program, sandboxTest, until } from './sandbox.ts'
@@ -69,6 +69,14 @@ describe('running a command', { concurrency: true }, () => {
     const result = spawnSync(program, ['status'], { env, encoding: 'utf8', timeout: 3000 })
     assert.equal(result.status, 125)
     assert.match(result.stderr, /XDG_STATE_HOME/)
+  })
+
+  sandboxTest('asks what a job started on its own to stop once the job is done', async (box) => {
+    const asked = join(box.root, 'asked')
+    const helper = `trap 'touch ${asked}; exit' TERM; while :; do sleep 0.05; done`
+    const run = await box.start('--', 'sh', '-c', 'setsid sh -c "$1" >/dev/null 2>&1 & sleep 0.2', 'sh', helper)
+    assert.equal(await run.done, 0)
+    assert.ok(existsSync(asked))
   })
 
   sandboxTest('leaves nothing running once it is done', (box) => {

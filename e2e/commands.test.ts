@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { writeFileSync } from 'node:fs'
+import { existsSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -17,6 +17,23 @@ describe('being told what to do', { concurrency: true }, () => {
     assert.deepEqual(await Promise.all([running.done, waiting.done]), [130, 130])
     assert.equal(waiting.stdout(), '')
     assert.equal(box.chonk('cancel', String(running.job)).status, 125)
+  })
+
+  sandboxTest('lets a helper clean up after the job it watches is stopped', async (box) => {
+    box.setRules({ reap: { grace: '3s' } })
+    // The helper runs in a session of its own, and cleans up once the job is gone.
+    const script = `eval "$2"
+      setsid sh -c 'while kill -0 $1; do sleep 0.05; done; sleep 0.3; rm "$0"' "$1" $$ >/dev/null 2>&1 &
+      touch "$1"; while :; do sleep 0.05; done`
+    const stop = async (name: string, setup: string) => {
+      const leftover = join(box.root, name)
+      const run = await box.start('--', 'sh', '-c', script, 'sh', leftover, setup)
+      await until('it started', () => existsSync(leftover))
+      assert.equal(box.chonk('cancel', String(run.job)).status, 0)
+      assert.equal(await run.done, 130)
+      assert.ok(!existsSync(leftover), `${name} was left behind`)
+    }
+    await Promise.all([stop('polite', ':'), stop('stubborn', 'trap "" TERM')])
   })
 
   sandboxTest('starts nothing while paused', async (box) => {

@@ -102,6 +102,9 @@ pub service Machine {
     fn birth(pid: u32) -> Option<u64>
     /// Every process under `pid`, without `pid` itself. Children come after their parents.
     fn descendants(pid: u32) -> Vec<u32>
+    /// The session `pid` is in, or `.None` when it's gone. A process stays in its parent's session unless it leaves on
+    /// purpose, to keep running on its own.
+    fn session(pid: u32) -> Option<u32>
     /// The memory the processes under each of `pids` use.
     fn memory_under(pids: Vec<u32>) -> Map<u32, u64>
     /// Makes orphans among this process's descendants its own children, so none of them can slip away.

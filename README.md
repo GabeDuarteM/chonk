@@ -66,7 +66,7 @@ Run builds, type checks and test suites through `chonk run -- COMMAND`, and quic
 
 **Running alone.** An `--alone` job waits until no other job runs, and holds back the ones behind it. While one is in line, jobs that have waited over 10 minutes go first, in the order they came, so `--alone` jobs can't keep the others waiting forever.
 
-**Stopping.** When memory stays over 85% for a minute, or over 90% for 10 seconds, chonk stops the job that started last and puts it back in the queue. The job gets 15 seconds to clean up. It runs again from the start after a minute, and that wait doubles each time. After being stopped three times, a job is protected. chonk never stops the oldest job, so at least one always gets to finish.
+**Stopping.** When memory stays over 85% for a minute, or over 90% for 10 seconds, chonk stops the job that started last and puts it back in the queue. The job gets 15 seconds to clean up. Anything it moved to a session of its own (with `setsid`, for example) is left alone until the rest of the job is gone, then gets 5 seconds to finish by itself before chonk stops it too. That way a script's helper can still remove a container. The job runs again from the start after a minute, and that wait doubles each time. After being stopped three times, a job is protected. chonk never stops the oldest job, so at least one always gets to finish.
 
 A job that chonk may stop has to be safe to run twice. Use `--protected` for the others.
 
@@ -102,7 +102,7 @@ settle = "1m"             # how long memory must be low again after stopping a j
 hold_above = 90           # percent
 
 [reap]
-grace = "15s"             # time to clean up before a job is killed
+grace = "15s"             # time to clean up before a job is killed, see Stopping above
 backoff = "1m"            # wait before the first new try, doubles every time
 backoff_max = "1h"
 protect_after = 3         # a job stopped this often is protected
@@ -159,7 +159,7 @@ chonk then goes by that folder alone.
 - chonk writes job output, commands and folders to `~/.local/state/chonk`, which only you can read. It never writes a job's environment to disk.
 - What chonk itself has to say goes to stderr, so stdout only has the command's output.
 - The command's stdout and stderr both end up on stdout, in the order they were written. Commands can't read from stdin.
-- When a command ends, chonk stops everything that it left running in the background, and only then ends itself. Start things that should stay, like a dev server, as a job of their own in a `background` queue.
+- When a command ends, chonk stops everything that it left running in the background, and only then ends itself. What runs in a session of its own gets 5 seconds to finish first. Start things that should stay, like a dev server, as a job of their own in a `background` queue.
 - Jobs get their umask and `ulimit` from the daemon, not from where you ran `chonk run`.
 - On a machine you use over SSH, run `loginctl enable-linger` once. Without it, systemd may stop your jobs when you log out.
 - Ctrl-C stops `chonk run` but not the job. Use `chonk cancel` for that.
