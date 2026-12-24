@@ -48,9 +48,13 @@ pub struct Plan { pub start: Vec<u64>, pub reap: Option<u64>, pub waiting: Vec<W
 
 pub fn plan(config: Config, jobs: Vec<Job>, reading: Reading, trend: Trend, paused: bool, now: u64) -> Plan {
     let line = [Entry { job: job.clone(), queue: find_queue(config, job.queue) } for job in jobs]
+    // A job that runs alone holds up everything else, and any busy queue that goes first can hold up a job that runs
+    // alone. So while one is waiting, jobs that waited too long go before all others, in the order they came.
+    let alone_waits = jobs.any { job => job.alone && job.stage == .Waiting }
     line.sort_by { a, b =>
-        // Queues that go first could otherwise keep a job from ever running alone.
-        b.is_overdue_alone(config.start, now).cmp(a.is_overdue_alone(config.start, now))
+        let a_turn = if alone_waits && a.is_overdue(config.start, now) { a.job.id } else { std.u64.MAX }
+        let b_turn = if alone_waits && b.is_overdue(config.start, now) { b.job.id } else { std.u64.MAX }
+        a_turn.cmp(b_turn)
             .then(b.queue.priority.cmp(a.queue.priority))
             .then(a.job.submitted.cmp(b.job.submitted))
             .then(a.job.id.cmp(b.job.id))
@@ -87,7 +91,7 @@ pub fn plan(config: Config, jobs: Vec<Job>, reading: Reading, trend: Trend, paus
             ahead = .Some(.OtherRunsAlone)
         } else if why == .QueueFull && line[i].is_overdue(config.start, now) && was_overtaken(line, line[i]) {
             saving.push(line[i].job.queue.clone())
-        } else if why == .TooBig && line[i].is_overdue(config.start, now) {
+        } else if why == .TooBig && line[i].is_overdue(config.start, now) && !waits_for_background(line, line[i]) {
             ahead = .Some(.BehindEarlier)
         }
     }
@@ -104,8 +108,6 @@ priv fn Entry.is_overdue(e: Entry, rules: StartRules, now: u64) -> bool {
     let waiting_since = std.num.max(e.job.submitted, e.job.reaped_at)
     has_lasted(.Some(waiting_since), rules.overtake_for, now)
 }
-
-priv fn Entry.is_overdue_alone(e: Entry, rules: StartRules, now: u64) -> bool { e.job.alone && e.is_overdue(rules, now) }
 
 priv fn Entry.skips_line(e: Entry) -> bool {
     let .Some(under) = e.queue.skip_line_under else { return false }
@@ -144,13 +146,14 @@ priv fn find_hold(
     // With none of our jobs running, waiting for memory to go down could take forever. Background jobs look at each
     // other too, or any number of them could start this way. A job that waited too long doesn't look at the ones that
     // skip the line, because there may always be some.
-    let overdue = !entry.job.alone && entry.is_overdue(config.start, now)
+    let overdue = entry.is_overdue(config.start, now)
     let idle = !line.any { e =>
-        if entry.queue.background { e.job.stage != .Waiting } else { e.is_busy() && !(overdue && e.skips_line()) }
+        if entry.queue.background { return e.job.stage != .Waiting }
+        e.is_busy() && !(overdue && !entry.job.alone && e.skips_line())
     }
     // Once it's idle, a job that runs alone starts no matter how those two are, so they shouldn't keep it from getting
     // there.
-    let eager = skips || idle || entry.is_overdue_alone(config.start, now)
+    let eager = skips || idle || (overdue && entry.job.alone)
     if !is_below(reading, if eager { config.memory.reap_above } else { config.memory.start_below }) {
         return .Some(.MemoryHigh)
     }
@@ -197,6 +200,11 @@ priv fn is_queue_full(line: Vec<Entry>, entry: Entry) -> bool {
     }
     // An empty queue takes a job of any size, or one bigger than the limit could never run.
     entry.queue.max_memory is .Some(max) && active > 0 && memory > max
+}
+
+/// Whether a background job may be waiting for another one, which may never end.
+priv fn waits_for_background(line: Vec<Entry>, entry: Entry) -> bool {
+    entry.queue.background && line.any { e => e.queue.background && e.job.stage != .Waiting }
 }
 
 /// Whether there would be room in the queue without the jobs that came later. Background jobs may never end, so waiting

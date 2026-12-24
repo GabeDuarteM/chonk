@@ -64,6 +64,8 @@ Run builds, type checks and test suites through `chonk run -- COMMAND`, and quic
 
 **Light jobs.** Jobs in the `light` queue start right away, unless memory is at 85% or the queue already runs 8 jobs. A command that needed 2 GB or more last time waits in line like a heavy one.
 
+**Running alone.** An `--alone` job waits until no other job runs, and holds back the ones behind it. While one is in line, jobs that have waited over 10 minutes go first, in the order they came, so `--alone` jobs can't keep the others waiting forever.
+
 **Stopping.** When memory stays over 85% for a minute, or over 90% for 10 seconds, chonk stops the job that started last and puts it back in the queue. The job gets 15 seconds to clean up. It runs again from the start after a minute, and that wait doubles each time. After being stopped three times, a job is protected. chonk never stops the oldest job, so at least one always gets to finish.
 
 A job that chonk may stop has to be safe to run twice. Use `--protected` for the others.
@@ -107,7 +109,7 @@ protect_after = 3         # a job stopped this often is protected
 
 [start]
 warmup = "1m"             # how long to watch a command chonk hasn't seen before
-overtake_for = "10m"      # how long smaller jobs may go ahead of one that doesn't fit
+overtake_for = "10m"      # how long others can pass a job before it gets its turn
 
 [queues.heavy]
 

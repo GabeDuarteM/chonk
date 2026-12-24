@@ -204,7 +204,7 @@ test "a job that doesn't fit is overtaken for ten minutes" {
     assert decide(reaped, using(100)).start == [2, 3]
 }
 
-test "a job waiting for its own queue or its own backoff holds up nobody" {
+test "a job waiting for its own queue, its own backoff or another background job holds up nobody" {
     let old = NOW - HOUR
     let jobs: Vec<Job> = [
         started(8, "pair", HOUR),
@@ -214,6 +214,11 @@ test "a job waiting for its own queue or its own backoff holds up nobody" {
         queued(3, "main"),
     ]
     assert decide(jobs, using(200)).start == [3]
+
+    let server = Job { expected: .Some(5000), submitted: old, ..queued(1, "servers") }
+    assert decide([started(9, "servers", HOUR), server.clone(), queued(2, "main")], using(200)).start == [2]
+    let p = decide([started(9, "main", HOUR), server, queued(2, "main")], using(200))
+    assert hold_of(p, 2) == .Some(.BehindEarlier)
 }
 
 test "small jobs skip the line" {
@@ -319,6 +324,17 @@ test "an alone job waits for the others and holds back the ones behind it" {
     let p = plan(policy_config(), jobs, using(750), settling, false, NOW)
     assert p.start == []
     assert hold_of(p, 2) == .Some(.WaitingToBeAlone)
+}
+
+test "while a job waits to run alone, the ones that waited too long go first, in the order they came" {
+    let old = Job { submitted: NOW - 12 * MINUTE, ..queued(1, "main") }
+    let alone = Job { submitted: NOW - 11 * MINUTE, alone: true, ..queued(2, "main") }
+    let urgent_alone = Job { alone: true, ..queued(3, "urgent") }
+    assert decide([alone, old.clone()], using(100)).start == [1]
+    assert decide([Job { submitted: NOW - 11 * MINUTE, ..urgent_alone.clone() }, old.clone()], using(100)).start == [1]
+
+    assert decide([queued(1, "main"), urgent_alone], using(100)).start == [3]
+    assert decide([old, queued(3, "urgent")], using(100)).start == [3, 1]
 }
 
 test "an alone job waits a moment after the last job, even one that came and went between two readings" {
