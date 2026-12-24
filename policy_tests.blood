@@ -300,12 +300,13 @@ test "a job bigger than its queue may use still runs, by itself" {
     assert hold_of(decide([big, started(8, "small", HOUR)], using(100)), 1) == .Some(.QueueFull)
 }
 
-test "an alone job waits for the others and holds back the ones behind it" {
-    let alone = Job { alone: true, ..queued(2, "main") }
+test "an alone job holds back the ones behind it once it waited too long" {
+    let alone = Job { alone: true, submitted: NOW - 10 * MINUTE, ..queued(2, "main") }
     let small = Job { expected: .Some(10), ..queued(4, "quick") }
-    let waiting: Vec<Job> = [queued(1, "main"), alone.clone(), queued(3, "main"), small.clone(), queued(5, "servers")]
+    let running = started(1, "main", HOUR)
+    let waiting: Vec<Job> = [running.clone(), alone.clone(), queued(3, "main"), small.clone(), queued(5, "servers")]
     let p = decide(waiting, using(100))
-    assert p.start == [1]
+    assert p.start == []
     assert hold_of(p, 2) == .Some(.WaitingToBeAlone)
     for id in 3..=5 {
         assert hold_of(p, id) == .Some(.OtherRunsAlone)
@@ -314,16 +315,24 @@ test "an alone job waits for the others and holds back the ones behind it" {
     let stopping = Job { stage: .Stopping, ..queued(9, "main") }
     assert hold_of(decide([alone.clone(), stopping], using(100)), 2) == .Some(.WaitingToBeAlone)
 
-    // It can't start while memory is high, so there's no point in holding back the small ones.
-    let jobs: Vec<Job> = [alone, small, started(9, "main", HOUR)]
-    assert decide(jobs, using(750)).start == [4]
-    // Unless it waited too long, because the small ones may be what keeps memory high.
-    jobs[0].submitted = NOW - 10 * MINUTE
+    // The small ones may be what keeps memory high.
     let settling = quiet()
     settling.reaped()
-    let p = plan(policy_config(), jobs, using(750), settling, false, NOW)
+    let p = plan(policy_config(), [alone.clone(), small, running.clone()], using(750), settling, false, NOW)
     assert p.start == []
     assert hold_of(p, 2) == .Some(.WaitingToBeAlone)
+
+    let early = Job { submitted: NOW - 10 * MINUTE + 1, ..alone }
+    let p = decide([running, early, queued(3, "main")], using(100))
+    assert p.start == [3]
+    assert hold_of(p, 2) == .Some(.WaitingToBeAlone)
+}
+
+test "with nothing running, an alone job gets its moment of rest before the ones behind it" {
+    let jobs: Vec<Job> = [Job { alone: true, ..queued(1, "main") }, queued(2, "main"), started(9, "servers", HOUR)]
+    let p = plan(policy_config(), jobs, using(100), Trend.new(), false, NOW)
+    assert p.start == []
+    assert hold_of(p, 2) == .Some(.OtherRunsAlone)
 }
 
 test "while a job waits to run alone, the ones that waited too long go first, in the order they came" {

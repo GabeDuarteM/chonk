@@ -46,6 +46,7 @@ describe('being told what to do', { concurrency: true }, () => {
   })
 
   sandboxTest('gives an --alone job the machine to itself', async (box) => {
+    box.setRules({ start: { warmup: '1s', overtake_for: '0s' } })
     const [first, second] = [join(box.root, 'first'), join(box.root, 'second')]
     const before = await box.start(...untilFile(first))
     await box.isPhase(before.job, 'Running')

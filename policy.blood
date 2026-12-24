@@ -87,11 +87,15 @@ pub fn plan(config: Config, jobs: Vec<Job>, reading: Reading, trend: Trend, paus
             continue
         }
         waiting.push(Wait { id, why })
-        if why == .WaitingToBeAlone {
+        let overdue = line[i].is_overdue(config.start, now)
+        let nothing_runs = !line.any { e => e.is_busy() }
+        // Holding the others back leaves the machine idle, so a job that runs alone only does that after waiting too
+        // long, or when all it still needs is a moment of rest.
+        if why == .WaitingToBeAlone && (overdue || nothing_runs) {
             ahead = .Some(.OtherRunsAlone)
-        } else if why == .QueueFull && line[i].is_overdue(config.start, now) && was_overtaken(line, line[i]) {
+        } else if why == .QueueFull && overdue && was_overtaken(line, line[i]) {
             saving.push(line[i].job.queue.clone())
-        } else if why == .TooBig && line[i].is_overdue(config.start, now) && !waits_for_background(line, line[i]) {
+        } else if why == .TooBig && overdue && !waits_for_background(line, line[i]) {
             ahead = .Some(.BehindEarlier)
         }
     }
