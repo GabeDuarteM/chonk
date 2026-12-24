@@ -1,5 +1,7 @@
 namespace chonk
 
+priv const MIB: u64 = 1 << 20
+
 pub fn show(overview: Overview, json: bool) needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
     if json {
         std.sys.Stdio.write_out(std.json.encode(overview))?
@@ -90,7 +92,11 @@ pub fn Hold.text(h: Hold, now: u64) -> str {
         .Settling => "memory was just too full, waiting for it to calm down",
         .CpuBusy => "the CPU is busy",
         .WarmingUp { job, .. } => "seeing how much memory job $job needs",
-        .TooBig => "not enough free memory for this job yet",
+        .TooBig { needs } => {
+            let need = if needs < MIB { "there isn't enough free memory yet" }
+                else { "it may need ${size_text(needs)}, and there isn't enough free memory for that yet" }
+            "$need, counting what the running jobs may still need"
+        },
         .BackingOff { until } => {
             let left = span_text(until - std.num.min(now, until))
             "it was stopped to free memory, trying again in $left"
@@ -103,14 +109,14 @@ pub fn Hold.text(h: Hold, now: u64) -> str {
 }
 
 /// Like `Hold.text`, but short enough for a column in `chonk top`.
-pub fn Hold.brief(h: Hold, expected: Option<u64>, now: u64) -> str {
+pub fn Hold.brief(h: Hold, now: u64) -> str {
     match h {
         .Paused => "paused",
         .ConfigBroken => "the config has a mistake",
         .MemoryUnknown => "can't read the memory",
         .Settling => "memory was just too full",
         .WarmingUp { job, until } => "measuring $job, ${span_text(until.saturating_sub(now))} left",
-        .TooBig => if expected is .Some(size) { "needs ${size_text(size)}" } else { "not enough free memory" },
+        .TooBig { needs } => if needs < MIB { "not enough free memory" } else { "needs ${size_text(needs)}" },
         .BackingOff { until } => "trying again in ${span_text(until.saturating_sub(now))}",
         .WaitingToBeAlone => "waits to run alone",
         .OtherRunsAlone => "another job runs alone",
@@ -129,7 +135,7 @@ pub fn span_text(ms: u64) -> str {
 }
 
 pub fn size_text(bytes: u64) -> str {
-    let megabytes = bytes / 1048576
+    let megabytes = bytes / MIB
     if megabytes < 1024 { return "${megabytes}M" }
     let tenths = bytes / 107374182
     "${tenths / 10}.${tenths % 10}G"

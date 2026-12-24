@@ -1,6 +1,6 @@
 namespace chonk
 
-pub const VERSION: str = "0.1.3"
+pub const VERSION: str = "0.1.4"
 
 /// The one part of a message that every version can read, so it has to stay in all of them.
 @derive(std.Json)

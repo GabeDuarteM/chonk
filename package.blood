@@ -8,4 +8,5 @@ Package {
         Dep { name: "toml", source: .Blood }
     ]
     ffi: Ffi { symbols: ["fchmod", "fcntl", "prctl", "waitpid"] }
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }

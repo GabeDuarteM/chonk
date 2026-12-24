@@ -145,7 +145,7 @@ priv fn paint_queues(mut g: terminal.Grid, area: ui.tokens.Area, s: Snapshot, no
 priv fn Snapshot.what_is_next(s: Snapshot, now: u64) -> str {
     let .Some(id) = s.first_in_line else { return "nothing waits" }
     for line in s.overview.jobs {
-        if line.order.id == id && line.waiting_for is .Some(why) { return "next $id: ${why.brief(line.expected, now)}" }
+        if line.order.id == id && line.waiting_for is .Some(why) { return "next $id: ${why.brief(now)}" }
     }
     "next $id"
 }
@@ -226,7 +226,7 @@ priv fn paint_job(mut g: terminal.Grid, row: u64, c: Columns, line: Line, projec
     let doing = match phase {
         .Running { .. } => return paint_meter(mut g, row, c, line.used, biggest),
         .Stopping => "stopping",
-        .Waiting => if line.waiting_for is .Some(why) { why.brief(line.expected, now) } else { "starting" },
+        .Waiting => if line.waiting_for is .Some(why) { why.brief(now) } else { "starting" },
         .Done { at, end, .. } => "${end_text(end)}, ${span_text(now.saturating_sub(at))} ago",
     }
     let _ = write(mut g, c.doing, row, c.doing_w, doing, icon_color)

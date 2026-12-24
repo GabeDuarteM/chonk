@@ -523,8 +523,8 @@ priv fn Daemon.snapshot(d: Daemon) -> Snapshot needs { std.sys.Fs, std.sys.Clock
     }
     let overview = d.overview(.None)?
     let jobs_memory = d.jobs_memory(overview.memory)
-    // A job that waits for its own queue or its next try holds up nobody, so others go first.
-    let next = d.waits.find_index { w => !(w.why is .QueueFull | .BackingOff { .. }) } ?? 0
+    // These jobs wait for something else than the machine, so others go first.
+    let next = d.waits.find_index { w => !(w.why is .QueueFull | .BackingOff { .. } | .BehindEarlier) } ?? 0
     Snapshot {
         overview, limits, queues, jobs_memory, samples: d.samples.clone(),
         first_in_line: if d.waits.is_empty() { .None } else { .Some(d.waits[next].id) },

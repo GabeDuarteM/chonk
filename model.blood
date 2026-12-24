@@ -46,6 +46,9 @@ pub struct ReapRules {
 @derive(Copy)
 pub struct StartRules {
     pub warmup: u64
+    /// The memory that a command nobody has seen before counts as.
+    pub assume: u64
+    pub save_room_after: u64
     pub overtake_for: u64
 }
 
@@ -57,7 +60,7 @@ pub struct Queue {
     pub protected: bool
     /// Its jobs run until someone stops them, like a dev server, so nobody waits for them to end.
     pub background: bool
-    /// Jobs expected to stay under this start right away. A job nobody has seen before counts as small.
+    /// Jobs that need less than this go before the others. So does one nobody has seen before.
     pub skip_line_under: Option<u64>
 }
 
@@ -96,7 +99,7 @@ pub enum Hold {
     Settling
     CpuBusy
     WarmingUp { job: u64, until: u64 }
-    TooBig
+    TooBig { needs: u64 }
     BackingOff { until: u64 }
     QueueFull
     BehindEarlier

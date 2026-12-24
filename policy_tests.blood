@@ -16,7 +16,12 @@ priv fn policy_config() -> Config {
         },
         cpu: CpuRules { hold_above: 90 },
         reap: ReapRules { grace: 10 * SECOND, backoff: MINUTE, backoff_max: HOUR, protect_after: 3 },
-        start: StartRules { warmup: MINUTE, overtake_for: 10 * MINUTE },
+        start: StartRules {
+            warmup: MINUTE,
+            assume: 60,
+            save_room_after: 3 * MINUTE,
+            overtake_for: 10 * MINUTE,
+        },
         keep: HOUR,
         queues: [
             new_queue("main"),
@@ -77,12 +82,12 @@ priv struct RoomCase { name: str, used: u64, grown: u64, expected: Option<u64>, 
 test "a job starts when the machine has room for it" {
     let cases = [
         RoomCase { name: "exactly fits", used: 690, grown: 100, expected: .Some(160), want: .None },
-        RoomCase { name: "one byte over", used: 690, grown: 100, expected: .Some(161), want: .Some(.TooBig) },
-        RoomCase { name: "the other may grow", used: 690, grown: 40, expected: .Some(101), want: .Some(.TooBig) },
+        RoomCase { name: "one byte over", used: 690, grown: 100, expected: .Some(161), want: .Some(.TooBig { needs: 161 }) },
+        RoomCase { name: "the other may grow", used: 690, grown: 40, expected: .Some(101), want: .Some(.TooBig { needs: 101 }) },
         RoomCase { name: "the other outgrew it", used: 690, grown: 300, expected: .Some(160), want: .None },
         RoomCase { name: "memory at the line", used: 700, grown: 100, expected: .Some(1), want: .Some(.MemoryHigh) },
-        RoomCase { name: "never seen before", used: 690, grown: 100, expected: .None, want: .None },
-        RoomCase { name: "huge", used: 100, grown: 0, expected: .Some(std.u64.MAX), want: .Some(.TooBig) },
+        RoomCase { name: "never seen before", used: 690, grown: 0, expected: .None, want: .None },
+        RoomCase { name: "huge", used: 100, grown: 0, expected: .Some(std.u64.MAX), want: .Some(.TooBig { needs: std.u64.MAX }) },
     ]
     for c in cases {
         let jobs: Vec<Job> = [
@@ -94,11 +99,17 @@ test "a job starts when the machine has room for it" {
     }
 }
 
-test "a job that waited too long isn't kept waiting by jobs that skip the line" {
-    let quick = Job { expected: .Some(10), ..started(8, "quick", MINUTE) }
-    let huge = Job { expected: .Some(5000), ..queued(1, "main") }
-    assert hold_of(decide([quick.clone(), huge.clone()], using(100)), 1) == .Some(.TooBig)
-    assert decide([quick.clone(), Job { submitted: NOW - 10 * MINUTE, ..huge }], using(100)).start == [1]
+test "a job that waited too long doesn't wait for a small one that has run for a while" {
+    let busy = Reading { cpu: 100, ..using(791) }
+    let long = Job { expected: .Some(10), ..started(8, "quick", 10 * MINUTE) }
+    let quick = Job { expected: .Some(10), ..started(8, "quick", 10 * MINUTE - 1) }
+    for queue in ["main", "quick"] {
+        let big = Job { expected: .None, submitted: NOW - 10 * MINUTE, ..queued(1, queue) }
+        assert decide([long.clone(), big.clone()], busy).start == [1]
+        assert decide([long.clone(), big.clone(), Job { id: 2, ..big.clone() }], busy).start == [1]
+        assert decide([quick.clone(), big.clone()], busy).start == []
+        assert decide([long.clone(), Job { submitted: NOW - 9 * MINUTE, ..big }], busy).start == []
+    }
 
     let alone = Job { alone: true, submitted: NOW - 10 * MINUTE, ..queued(1, "main") }
     let p = decide([quick, alone, Job { expected: .Some(10), ..queued(2, "urgent") }], using(100))
@@ -110,6 +121,13 @@ test "a busy CPU holds new jobs" {
     let jobs: Vec<Job> = [started(1, "main", HOUR), queued(2, "main")]
     assert decide(jobs, Reading { cpu: 89, ..using(100) }).start == [2]
     assert hold_of(decide(jobs, Reading { cpu: 90, ..using(100) }), 2) == .Some(.CpuBusy)
+
+    let old = Job { submitted: NOW - 10 * MINUTE, ..queued(2, "main") }
+    let light = Job { expected: .Some(10), ..started(3, "quick", MINUTE) }
+    let busy = Reading { cpu: 95, ..using(100) }
+    assert decide([light.clone(), old.clone(), Job { id: 4, ..old.clone() }], busy).start == [2]
+    assert hold_of(decide([light.clone(), queued(2, "main")], busy), 2) == .Some(.CpuBusy)
+    assert hold_of(decide([started(1, "main", HOUR), light, old], busy), 2) == .Some(.CpuBusy)
 }
 
 test "every pool needs room" {
@@ -117,7 +135,7 @@ test "every pool needs room" {
     let full = Reading { pools: [Pool { used: 100, total: 1000 }, Pool { used: 70, total: 100 }], cpu: 0 }
     assert hold_of(decide(jobs, full), 2) == .Some(.MemoryHigh)
     let tight = Reading { pools: [Pool { used: 100, total: 1000 }, Pool { used: 10, total: 100 }], cpu: 0 }
-    assert hold_of(decide(jobs, tight), 2) == .Some(.TooBig)
+    assert hold_of(decide(jobs, tight), 2) is .Some(.TooBig { .. })
 }
 
 test "a job that starts takes up room for the next one" {
@@ -127,7 +145,7 @@ test "a job that starts takes up room for the next one" {
     }
     let p = decide(jobs, using(300))
     assert p.start == [1, 2]
-    assert p.waiting == [Wait { id: 3, why: .TooBig }, Wait { id: 4, why: .TooBig }]
+    assert p.waiting == [Wait { id: 3, why: .TooBig { needs: 250 } }, Wait { id: 4, why: .TooBig { needs: 250 } }]
 }
 
 test "with nothing running, the first job in line starts even if it's too big or the CPU is busy" {
@@ -141,7 +159,7 @@ test "with nothing running, the first job in line starts even if it's too big or
     assert hold_of(decide([big.clone()], using(850)), 1) == .Some(.MemoryHigh)
     assert decide([big.clone(), started(3, "servers", HOUR)], busy).start == [1]
     let stopping = Job { stage: .Stopping, ..queued(3, "main") }
-    assert hold_of(decide([big.clone(), stopping], using(690)), 1) == .Some(.TooBig)
+    assert hold_of(decide([big.clone(), stopping], using(690)), 1) is .Some(.TooBig { .. })
 
     let backing_off = Job { reaps: 1, reaped_at: NOW - 1, ..queued(1, "main") }
     assert decide([backing_off, Job { expected: .Some(5000), ..queued(2, "main") }], busy).start == [2]
@@ -154,22 +172,159 @@ test "background jobs only skip the memory rules when nothing else runs" {
     assert hold_of(p, 2) == .Some(.MemoryHigh)
 }
 
-test "a job nobody has seen before gets a minute to grow" {
+test "jobs nobody has seen before start one at a time, and the known ones don't wait for that" {
     let unseen = Job { expected: .None, ..queued(1, "main") }
-    let p = decide([unseen.clone(), queued(2, "main"), queued(3, "quick")], using(100))
-    assert p.start == [1]
+    let small = Job { expected: .Some(10), ..queued(4, "quick") }
+    let p = decide([unseen.clone(), Job { id: 2, ..unseen.clone() }, queued(3, "main"), small], using(100))
+    assert p.start == [1, 3, 4]
     assert hold_of(p, 2) == .Some(.WarmingUp { job: 1, until: NOW + MINUTE })
-
-    let small = Job { expected: .Some(10), ..queued(3, "quick") }
-    assert decide([unseen.clone(), queued(2, "main"), small], using(100)).start == [1, 3]
 
     let young = Job { expected: .None, ..started(9, "main", MINUTE - 1) }
     let younger = Job { expected: .None, ..started(8, "main", 1) }
-    let p = decide([younger, young, queued(2, "main")], using(100))
-    assert hold_of(p, 2) == .Some(.WarmingUp { job: 8, until: NOW - 1 + MINUTE })
+    let p = decide([younger, young, unseen.clone()], using(100))
+    assert hold_of(p, 1) == .Some(.WarmingUp { job: 8, until: NOW - 1 + MINUTE })
     let grown = Job { expected: .None, ..started(9, "main", MINUTE) }
-    assert decide([grown, queued(2, "main")], using(100)).start == [2]
+    assert decide([grown, unseen.clone()], using(100)).start == [1]
     assert decide([started(9, "main", 1), unseen], using(100)).start == [1]
+}
+
+priv struct AssumeCase { name: str, age: u64, used: u64, room: u64 }
+
+test "a running job nobody has seen before counts as the assumed size for a minute" {
+    let cases = [
+        AssumeCase { name: "just started", age: 1, used: 0, room: 190 },
+        AssumeCase { name: "half grown", age: 1, used: 30, room: 220 },
+        AssumeCase { name: "outgrew it", age: 1, used: 70, room: 250 },
+        AssumeCase { name: "after a minute", age: MINUTE, used: 0, room: 250 },
+    ]
+    for c in cases {
+        let unseen = Job { expected: .None, used: c.used, ..started(1, "main", c.age) }
+        let fits = Job { expected: .Some(c.room), ..queued(2, "main") }
+        let too_big = Job { expected: .Some(c.room + 1), ..fits.clone() }
+        std.test.assert_eq(c.name, hold_of(decide([unseen.clone(), fits], using(600)), 2), .None)
+        std.test.assert_eq(c.name, hold_of(decide([unseen, too_big], using(600)), 2), .Some(.TooBig { needs: c.room + 1 }))
+    }
+}
+
+test "a burst of small jobs only starts as far as it fits" {
+    let jobs: Vec<Job> = [started(20, "main", HOUR)]
+    for id in 1..=8 { jobs.push(Job { expected: .None, ..queued(id, "quick") }) }
+    let p = decide(jobs, using(600))
+    assert p.start == [1, 2, 3, 4]
+    assert hold_of(p, 5) is .Some(.TooBig { .. })
+}
+
+test "small jobs that waited too long still only start as far as they fit" {
+    let jobs: Vec<Job> = [Job { expected: .Some(40), used: 40, ..started(20, "quick", MINUTE) }]
+    for id in 1..=4 { jobs.push(Job { expected: .None, submitted: NOW - 11 * MINUTE, ..queued(id, "quick") }) }
+    let p = decide(jobs, using(700))
+    assert p.start == [1, 2]
+    assert hold_of(p, 3) is .Some(.TooBig { .. })
+    assert decide(jobs, using(840)).start == []
+}
+
+test "a job that waited too long doesn't hold up the ones that came before it" {
+    let growing = Job { expected: .Some(250), ..started(9, "main", HOUR) }
+    let urgent = Job { submitted: NOW - 10 * MINUTE, expected: .Some(60), ..queued(2, "urgent") }
+    let before = Job { expected: .Some(10), ..queued(1, "main") }
+    let p = decide([growing.clone(), urgent.clone(), before.clone(), Job { id: 3, ..before.clone() }], using(690))
+    assert hold_of(p, 2) is .Some(.TooBig { .. })
+    assert p.start == [1]
+    assert hold_of(p, 3) == .Some(.BehindEarlier)
+
+    // Another one that waited too long doesn't change that.
+    let small = Job { submitted: NOW - 10 * MINUTE, expected: .Some(40), ..queued(4, "quick") }
+    let p = decide([growing, urgent, Job { id: 3, ..before }, small], using(690))
+    assert p.start == []
+    assert hold_of(p, 3) == .Some(.BehindEarlier)
+}
+
+test "a job that waited a while gets room saved from later small jobs" {
+    let big = Job { expected: .Some(250), submitted: NOW - 3 * MINUTE, ..queued(5, "main") }
+    let small = Job { expected: .Some(40), ..queued(6, "quick") }
+    let running = started(1, "main", HOUR)
+    let quick = Job { used: 40, expected: .Some(40), ..started(2, "quick", MINUTE) }
+    let jobs: Vec<Job> = [running, quick, big, small]
+    let p = decide(jobs, using(630))
+    assert p.start == []
+    assert hold_of(p, 5) is .Some(.TooBig { .. })
+    assert hold_of(p, 6) == .Some(.BehindEarlier)
+
+    let early = jobs.clone()
+    early[2].submitted += 1
+    assert decide(early, using(630)).start == [6]
+
+    let earlier = jobs.clone()
+    earlier[3].id = 4
+    assert decide(earlier, using(630)).start == [4]
+
+    // Without the small ones, something else would still be in its way.
+    let no_use = jobs.clone()
+    no_use[1].used = 10
+    no_use[1].expected = .Some(10)
+    assert decide(no_use, using(630)).start == [6]
+
+    // A small one that runs this long may go on for hours.
+    let long = jobs.clone()
+    long[1].stage = .Running { since: NOW - 10 * MINUTE }
+    assert decide(long, using(630)).start == [6]
+}
+
+test "a job that only fits on an empty machine gets that chance too" {
+    let huge = Job { expected: .Some(5000), submitted: NOW - 3 * MINUTE, ..queued(5, "main") }
+    let small = Job { expected: .Some(40), ..queued(6, "quick") }
+    let quick = Job { used: 40, expected: .Some(40), ..started(2, "quick", MINUTE) }
+    assert hold_of(decide([quick.clone(), huge.clone(), small.clone()], using(100)), 6) == .Some(.BehindEarlier)
+    assert decide([started(1, "main", HOUR), quick, huge, small], using(200)).start == [6]
+}
+
+test "a server nobody has seen before doesn't need room for a guess, but the jobs after it do" {
+    let server = Job { expected: .None, ..queued(2, "servers") }
+    let other = Job { used: 10, expected: .Some(160), ..started(1, "main", HOUR) }
+    let p = decide([other, server, Job { expected: .Some(1), ..queued(3, "main") }], using(690))
+    assert p.start == [2]
+    assert hold_of(p, 3) is .Some(.TooBig { .. })
+}
+
+test "on a small machine, a job nobody has seen before still fits when memory is low enough" {
+    let small = Reading { pools: [Pool { used: 69, total: 100 }], cpu: 0 }
+    for queue in ["main", "quick"] {
+        assert decide([started(1, "main", HOUR), Job { expected: .None, ..queued(2, queue) }], small).start == [2]
+    }
+}
+
+test "a big job in a queue for small ones waits in line" {
+    let big = Job { expected: .Some(100), ..queued(2, "quick") }
+    let config = policy_config()
+    for q in mut config.queues { if q.name == "quick" { q.priority = 10 } }
+    let jobs: Vec<Job> = [started(9, "main", HOUR), queued(1, "main"), big]
+    assert plan(config, jobs, using(690), quiet(), false, NOW).start == [1]
+}
+
+test "the oldest job gets the room, even with one that goes first behind it" {
+    let quick = Job { used: 40, expected: .Some(40), ..started(1, "quick", MINUTE) }
+    let oldest = Job { expected: .Some(250), submitted: NOW - 4 * MINUTE, ..queued(2, "main") }
+    let urgent = Job { expected: .Some(10), submitted: NOW - 3 * MINUTE, ..queued(3, "urgent") }
+    let small = Job { expected: .Some(40), ..queued(4, "quick") }
+    let p = decide([started(9, "main", HOUR), quick, oldest, urgent, small], using(630))
+    assert p.start == [3]
+    assert hold_of(p, 4) == .Some(.BehindEarlier)
+}
+
+test "saving room also gets memory low enough for the job to start" {
+    let big = Job { submitted: NOW - 3 * MINUTE, ..queued(5, "main") }
+    let small = Job { expected: .Some(40), ..queued(6, "quick") }
+    let quick = Job { used: 40, expected: .Some(40), ..started(2, "quick", MINUTE) }
+    let jobs: Vec<Job> = [started(1, "main", HOUR), quick, big, small]
+    let p = decide(jobs, using(700))
+    assert hold_of(p, 5) == .Some(.MemoryHigh)
+    assert hold_of(p, 6) == .Some(.BehindEarlier)
+
+    let settling = Trend.new()
+    settling.reaped()
+    let p = plan(policy_config(), jobs, using(690), settling, false, NOW)
+    assert hold_of(p, 5) == .Some(.Settling)
+    assert hold_of(p, 6) == .Some(.BehindEarlier)
 }
 
 test "the line goes by priority, then age, then id" {
@@ -197,7 +352,7 @@ test "a job that doesn't fit is overtaken for ten minutes" {
     late.push(Job { submitted: NOW - 10 * MINUTE, ..big.clone() })
     let p = decide(late, using(100))
     assert p.start == [3]
-    assert hold_of(p, 1) == .Some(.TooBig)
+    assert hold_of(p, 1) is .Some(.TooBig { .. })
     assert hold_of(p, 2) == .Some(.BehindEarlier)
 
     // The time it spent running before a reap isn't waiting.
@@ -216,6 +371,13 @@ test "a job waiting for its own queue, its own backoff or another background job
         queued(3, "main"),
     ]
     assert decide(jobs, using(200)).start == [3]
+    let backs_off = Job { submitted: old, reaps: 6, reaped_at: NOW - 11 * MINUTE, ..queued(1, "pair") }
+    assert decide([started(9, "pair", HOUR), backs_off, queued(2, "pair")], using(200)).start == [2]
+
+    let huge = Job { expected: .Some(5000), submitted: old, ..queued(2, "pair") }
+    let p = decide([started(9, "pair", HOUR), huge, queued(1, "pair"), queued(3, "pair")], using(200))
+    assert p.start == [1]
+    assert hold_of(p, 3) == .Some(.QueueFull)
 
     let server = Job { expected: .Some(5000), submitted: old, ..queued(1, "servers") }
     assert decide([started(9, "servers", HOUR), server.clone(), queued(2, "main")], using(200)).start == [2]
@@ -227,7 +389,7 @@ test "small jobs skip the line" {
     let small = Job { expected: .Some(49), ..queued(2, "quick") }
     let unseen = Job { expected: .None, ..queued(2, "quick") }
     let young = Job { expected: .None, ..started(9, "main", 1) }
-    let busy = Reading { cpu: 100, ..using(849) }
+    let busy = Reading { cpu: 100, ..using(790) }
     let settling = Trend.new()
     settling.reaped()
     for job in [small.clone(), unseen] {
@@ -236,7 +398,7 @@ test "small jobs skip the line" {
 
     assert hold_of(decide([small.clone()], using(850)), 2) == .Some(.MemoryHigh)
     let not_small = Job { expected: .Some(50), ..small.clone() }
-    assert hold_of(decide([young.clone(), not_small], using(100)), 2) == .Some(.WarmingUp { job: 9, until: NOW - 1 + MINUTE })
+    assert hold_of(decide([young.clone(), not_small], using(790)), 2) == .Some(.MemoryHigh)
     assert hold_of(plan(policy_config(), [small.clone()], using(0), Trend.new(), true, NOW), 2) == .Some(.Paused)
     let until = NOW - 1 + MINUTE
     let reaped = Job { reaps: 1, reaped_at: NOW - 1, ..small.clone() }
@@ -261,7 +423,8 @@ test "a queue uses no more memory than it may" {
         ShareCase { name: "will grow", used: 50, grows_to: .Some(101), expected: .Some(100), want: .Some(.QueueFull) },
         ShareCase { name: "outgrew it", used: 101, grows_to: .Some(50), expected: .Some(100), want: .Some(.QueueFull) },
         ShareCase { name: "unseen", used: 101, grows_to: .None, expected: .Some(100), want: .Some(.QueueFull) },
-        ShareCase { name: "new one unseen", used: 200, grows_to: .Some(1), expected: .None, want: .None },
+        ShareCase { name: "new one unseen", used: 140, grows_to: .Some(1), expected: .None, want: .None },
+        ShareCase { name: "new one may not fit", used: 141, grows_to: .Some(1), expected: .None, want: .Some(.QueueFull) },
     ]
     for c in cases {
         let jobs: Vec<Job> = [
@@ -337,7 +500,7 @@ test "with nothing running, an alone job gets its moment of rest before the ones
     assert hold_of(p, 2) == .Some(.OtherRunsAlone)
 }
 
-test "while a job waits to run alone, the ones that waited too long go first, in the order they came" {
+test "jobs that waited too long go first, in the order they came" {
     let old = Job { submitted: NOW - 12 * MINUTE, ..queued(1, "main") }
     let alone = Job { submitted: NOW - 11 * MINUTE, alone: true, ..queued(2, "main") }
     let urgent_alone = Job { alone: true, ..queued(3, "urgent") }
@@ -345,7 +508,7 @@ test "while a job waits to run alone, the ones that waited too long go first, in
     assert decide([Job { submitted: NOW - 11 * MINUTE, ..urgent_alone.clone() }, old.clone()], using(100)).start == [1]
 
     assert decide([queued(1, "main"), urgent_alone], using(100)).start == [3]
-    assert decide([old, queued(3, "urgent")], using(100)).start == [3, 1]
+    assert decide([old, queued(3, "urgent")], using(100)).start == [1, 3]
 }
 
 test "an alone job waits a moment after the last job, even one that came and went between two readings" {

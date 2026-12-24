@@ -2,9 +2,12 @@ namespace chonk
 
 pub enum ClientError { Refused { why: str }, NoDaemon { why: str } }
 
+@derive(Copy)
+pub struct DaemonBusy {}
+
 const REPLY_PATIENCE_NS: u64 = 5000000000
 const TRY_AGAIN_MS: i64 = 50
-/// Long, because the machine may be overloaded when someone reaches for chonk.
+/// How long to try to get a daemon running. Long, because the machine may be overloaded when someone reaches for chonk.
 const DAEMON_PATIENCE_NS: u64 = 30000000000
 /// How long a new daemon gets before another one is started. Only one of them ever runs.
 const LAUNCH_EVERY_NS: u64 = 5000000000
@@ -13,18 +16,35 @@ const LONGEST_SOCKET_PATH: u64 = 100
 const FOLLOW_EVERY_MS: i64 = 100
 const ASK_WHY_EVERY_NS: u64 = 2000000000
 
+/// Waits for as long as the daemon is busy, since giving up on an overloaded machine only loses the caller's place.
 pub fn ask(home: Home, request: Request) -> Response
     needs {
-        Machine, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.os.Libc, std.sys.Poll
+        Machine, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.os.Libc, std.sys.Poll,
+        std.sys.Stdio
     } fails { ClientError }
 {
-    ask_within(home, request, DAEMON_PATIENCE_NS)?
+    let began = std.sys.Clock.now()
+    let told = false
+    loop {
+        return ask_within(home, request, DAEMON_PATIENCE_NS) catch {
+            DaemonBusy {} => {
+                if !told && std.sys.Clock.now() >= began + REPLY_PATIENCE_NS {
+                    let log = home.file("daemon.log")
+                    std.sys.Stdio.eprintln("chonk: the daemon is slow to answer, still waiting for it. Its log is in $log")
+                    told = true
+                }
+                std.sys.Clock.sleep(std.time.millis(TRY_AGAIN_MS))
+                continue
+            }
+            e => fail e,
+        }
+    }
 }
 
 pub fn ask_within(home: Home, request: Request, patience_ns: u64) -> Response
     needs {
         Machine, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.os.Libc, std.sys.Poll
-    } fails { ClientError }
+    } fails { ClientError, DaemonBusy }
 {
     let socket = home.file("socket")
     if socket.len() > LONGEST_SOCKET_PATH {
@@ -38,11 +58,8 @@ pub fn ask_within(home: Home, request: Request, patience_ns: u64) -> Response
     while std.sys.Clock.now() < deadline {
         let answer = exchange(home, message, reply_patience) catch {
             std.sys.IoError { kind, .. } => {
-                // There is a daemon, it just has too many callers, so another one wouldn't help.
-                if kind == .WouldBlock {
-                    std.sys.Clock.sleep(std.time.millis(TRY_AGAIN_MS))
-                    continue
-                }
+                // `WouldBlock` means that too many others are waiting for an answer.
+                if kind == .WouldBlock || kind == .TimedOut { fail DaemonBusy {} }
                 .None
             }
         }
@@ -123,10 +140,14 @@ pub fn follow(home: Home, id: u64) -> u8
         // Asking also brings the daemon back if it went away. A running job gets by without it for now, and a daemon
         // that refuses is a newer one after an update, which takes care of this job just as well.
         if now >= asked_at + ASK_WHY_EVERY_NS {
-            asked_at = now
-            let why = waiting_for(home, id) catch { e => if running || e is .Refused { .. } { .None } else { fail e } }
-            // Many jobs can warm up while this one waits, and that's not news every time.
+            let why = waiting_for(home, id) catch {
+                DaemonBusy {} => told,
+                e => if running || e is .Refused { .. } { .None } else { fail e }
+            }
+            asked_at = std.sys.Clock.now()
+            // Another job that warms up isn't news, and neither is a better measurement.
             let same = why == told || (why is .Some(.WarmingUp { .. }) && told is .Some(.WarmingUp { .. }))
+                || (why is .Some(.TooBig { .. }) && told is .Some(.TooBig { .. }))
             if !same && why is .Some(hold) {
                 std.sys.Stdio.eprintln("chonk: job $id is waiting: ${hold.text(wall_ms())}")
             }
@@ -139,9 +160,9 @@ pub fn follow(home: Home, id: u64) -> u8
 priv fn waiting_for(home: Home, id: u64) -> Option<Hold>
     needs {
         Machine, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.os.Libc, std.sys.Poll
-    } fails { ClientError }
+    } fails { ClientError, DaemonBusy }
 {
-    let .Status(overview) = ask(home, .Status { job: .Some(id) })? else { return .None }
+    let .Status(overview) = ask_within(home, .Status { job: .Some(id) }, DAEMON_PATIENCE_NS)? else { return .None }
     if overview.jobs.is_empty() { .None } else { overview.jobs[0].waiting_for }
 }
 
