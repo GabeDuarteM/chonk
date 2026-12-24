@@ -1,0 +1,57 @@
+namespace chonk
+
+@derive(std.Json)
+pub struct Seen { pub key: str, pub peak: u64, pub at: u64 }
+
+@derive(std.Json)
+pub struct History { pub next_id: u64, pub seen: Vec<Seen> }
+
+const FORGET_AFTER: u64 = 90 * 24 * HOUR
+
+pub fn History.peak(h: History, key: str) -> Option<u64> {
+    for s in h.seen {
+        if s.key == key { return .Some(s.peak) }
+    }
+    .None
+}
+
+/// A run that was cut short or failed may have stopped before it got big, so it can raise the number but not lower it.
+pub fn History.learn(mut h: History, key: str, peak: u64, finished: bool, now: u64) {
+    // It was over before anyone measured it.
+    if peak == 0 { return }
+    let known = if finished { 0 } else { h.peak(key) ?? 0 }
+    h.seen.retain { s => s.key != key && s.at + FORGET_AFTER > now }
+    h.seen.push(Seen { key: key.clone(), peak: std.num.max(peak, known), at: now })
+}
+
+/// Every worktree of a Git repository counts as the same project.
+pub fn command_key(dir: str, command: Vec<str>) -> str needs { std.sys.Fs } {
+    let root = dir.clone()
+    loop {
+        let marker = std.path.join(root, ".git")
+        if std.sys.Fs.exists(marker) ?? false {
+            let project = main_repository(marker) ?? root.clone()
+            let inside = std.path.relative(root, dir)
+            let words = std.text.join(command, " ")
+            return "$project\n$inside\n$words"
+        }
+        let up = std.path.parent(root) ?? ""
+        if up == "" || up == root {
+            let words = std.text.join(command, " ")
+            return "$dir\n\n$words"
+        }
+        root = up
+    }
+}
+
+/// The repository a worktree belongs to. Its `.git` is a file that points there, and a plain checkout has a folder.
+priv fn main_repository(marker: str) -> Option<str> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(marker)? } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let target = text.trim()
+    if !target.starts_with("gitdir: ") { return .None }
+    let at = target.find("/.git/worktrees/") catch { std.NotFound => return .None }
+    .Some(target["gitdir: ".len()..at].clone())
+}

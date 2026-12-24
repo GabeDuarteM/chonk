@@ -1,0 +1,195 @@
+/// The keeper: a small process per job that outlives the daemon. It starts when the job is submitted, holds its
+/// environment, and does what it's told by signal until the job is done.
+namespace chonk
+
+/// What each signal tells a keeper. Every one is safe to send twice.
+pub const START: std.sys.Signal = std.sys.Signal.Usr1
+pub const REAP: std.sys.Signal = std.sys.Signal.Usr2
+pub const CANCEL: std.sys.Signal = std.sys.Signal.Quit
+
+const LOOK_EVERY_NS: u64 = 50000000
+const SIGTERM: i32 = 15
+pub const SIGKILL: i32 = 9
+const SIGCONT: i32 = 18
+
+pub fn keep(folder: str, grace: u64)
+    needs { Machine, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { std.sys.IoError }
+{
+    let me = std.sys.Process.pid()
+    Machine.adopt_orphans()?
+    let watcher = std.sys.Signals.open([.Usr1, .Usr2, .Quit, .Term, .Hup, .Int])?
+    defer { std.sys.Signals.close(move watcher) ?? () }
+    let order = load_order(folder) ?? fail std.sys.IoError { kind: .NotFound, path: folder.clone() }
+    let progress = Progress { keeper: Process.of(me), main: .None, phase: .Waiting, reaps: 0, reaped_at: 0 }
+    save_progress(folder, progress)?
+    // Whatever goes wrong from here on, nothing the job started may be left behind.
+    errdefer { let _ = stop_all(me, watcher, 0, .None) ?? .None }
+
+    while !(progress.phase is .Done { .. }) {
+        if wait_for_start(watcher)? is .Some(end) {
+            progress.enter(folder, .Done { started: .None, at: wall_ms(), end })?
+            return
+        }
+        let since = wall_ms()
+        // Nothing may run that the daemon doesn't know about. When the disk is full it gives the order again later, unless
+        // the job was cancelled by then or there's no room anymore.
+        progress.phase = .Running { since }
+        try { save_progress(folder, progress)? } catch {
+            e => {
+                if e.kind == .NotFound { fail e }
+                progress.phase = .Waiting
+                continue
+            }
+        }
+        let main = try { start(folder, order)? } catch {
+            e => {
+                progress.enter(folder, .Done { started: .None, at: wall_ms(), end: not_started(e) })?
+                return
+            }
+        }
+        progress.main = .Some(Process.of(main))
+        save_progress(folder, progress) ?? ()
+
+        match watch(main, watcher)? {
+            .Ended(end) => {
+                // What it left running still takes up room, so the job isn't done until that's gone too.
+                let at = wall_ms()
+                let _ = stop_all(me, watcher, grace, .Some(end.clone()))?
+                progress.enter(folder, .Done { started: .Some(since), at, end })?
+            }
+            .Stop(asked) => {
+                // Stopping can't wait for a full disk, because it's what frees the memory.
+                progress.phase = .Stopping
+                save_progress(folder, progress) ?? ()
+                if stop_all(me, watcher, grace, asked)? is .Some(end) {
+                    progress.enter(folder, .Done { started: .Some(since), at: wall_ms(), end })?
+                } else {
+                    progress.main = .None
+                    progress.reaps += 1
+                    progress.reaped_at = wall_ms()
+                    progress.enter(folder, .Waiting)?
+                }
+            }
+        }
+    }
+}
+
+/// Keeps trying when the disk is full, because giving up would lose how the job ended.
+priv fn Progress.enter(mut p: Progress, folder: str, phase: Phase)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError }
+{
+    p.phase = phase.clone()
+    loop {
+        try {
+            save_progress(folder, p)?
+            return
+        } catch {
+            e => if e.kind == .NotFound { fail e },
+        }
+        std.sys.Clock.sleep(std.time.millis(1000))
+    }
+}
+
+/// How the job ends when its keeper gets `signal`, or `.None` for a signal that doesn't end it.
+priv fn end_from(signal: std.sys.Signal) -> Option<End> {
+    if signal == CANCEL { return .Some(.Cancelled) }
+    if signal is .Term | .Int { return .Some(.Interrupted) }
+    .None
+}
+
+/// Returns `.None` when it's time to start, or how the job ended without running.
+priv fn wait_for_start(watcher: std.sys.SignalWatcher) -> Option<End>
+    needs { std.sys.Signals } fails { std.sys.IoError }
+{
+    loop {
+        if std.sys.Signals.wait(watcher, .None)? is .Some(signal) {
+            if signal == START { return .None }
+            let end = end_from(signal)
+            if end.is_some() { return end }
+        }
+    }
+}
+
+priv fn start(folder: str, order: Order) -> u32 needs { std.sys.Process } fails { std.sys.IoError } {
+    let log = std.sys.Stream.File { path: log_path(folder), append: true }
+    let command = job_command(order.wanted.command)
+    command.cwd = order.wanted.dir.clone()
+    spawn_apart(command, log)?
+}
+
+pub fn job_command(words: Vec<str>) -> std.sys.Command {
+    if words.len() == 1 && words[0].contains(" ") {
+        std.sys.argv_command(["/bin/sh", "-c", words[0].clone()])
+    } else {
+        std.sys.argv_command(words)
+    }
+}
+
+pub fn spawn_apart(command: std.sys.Command, output: std.sys.Stream) -> u32
+    needs { std.sys.Process } fails { std.sys.IoError }
+{
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Null, stdout: output.clone(), stderr: .MergeStdout,
+        own_group: true, reset_sigpipe: true, detached: true,
+    })?
+    match move std.sys.IoChild.detach(move child) {
+        .Ok(pid) => pid,
+        .Err(std.sys.IoDetachError { child, error }) => {
+            std.sys.IoChild.abort(move child)
+            fail error
+        }
+    }
+}
+
+/// `Stop` holds how the job ends, or `.None` when it goes back in line.
+priv enum Watched { Ended(End), Stop(Option<End>) }
+
+priv fn watch(main: u32, watcher: std.sys.SignalWatcher) -> Watched
+    needs { Machine, std.sys.Signals } fails { std.sys.IoError }
+{
+    loop {
+        if std.sys.Signals.wait(watcher, .Some(LOOK_EVERY_NS))? is .Some(signal) {
+            if signal == REAP { return .Stop(.None) }
+            let end = end_from(signal)
+            if end.is_some() { return .Stop(end) }
+        }
+        while Machine.collect_child() is .Some(child) {
+            if child.pid == main {
+                return .Ended(End.of(child.exit))
+            }
+        }
+    }
+}
+
+/// A cancel that comes in while a reaped job is stopping wins, so this returns how the job ends after all.
+priv fn stop_all(me: u32, watcher: std.sys.SignalWatcher, grace: u64, asked: Option<End>) -> Option<End>
+    needs { Machine, std.sys.Signals, std.sys.Clock } fails { std.sys.IoError }
+{
+    let end = asked.clone()
+    let deadline = std.sys.Clock.now() + grace * 1000000
+    for pid in Machine.descendants(me) {
+        Machine.send(pid, SIGTERM)
+        // A paused process only sees the request once it runs again.
+        Machine.send(pid, SIGCONT)
+    }
+    loop {
+        while Machine.collect_child().is_some() {}
+        let left = Machine.descendants(me)
+        if left.is_empty() { return end }
+        if std.sys.Clock.now() >= deadline {
+            for pid in left { Machine.send(pid, SIGKILL) }
+        }
+        if std.sys.Signals.wait(watcher, .Some(LOOK_EVERY_NS))? is .Some(signal) {
+            if end.is_none() { end = end_from(signal) }
+        }
+    }
+}
+
+pub fn not_started(error: std.sys.IoError) -> End {
+    let reason = match error.kind {
+        .NotFound => "it doesn't exist",
+        .Denied => "it isn't allowed to run",
+        _ => "${error.kind}",
+    }
+    .NotStarted { why: "can't start ${error.path}: $reason" }
+}

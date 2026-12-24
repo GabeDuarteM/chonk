@@ -1,0 +1,162 @@
+namespace chonk
+
+/// Keeps your machine busy without overloading it. Put it in front of a heavy command, and it runs when there's room.
+@derive(cli.Command)
+pub enum Command {
+    @cli.Command(help: "Run a command when there's room, show its output and end with its exit code")
+    Run {
+        @cli.Command(short: "q", default: "heavy", value_name: "NAME", help: "Queue to run it in")
+        queue: str
+        @cli.Command(help: "Never stop it to free memory, for work that can't be cut off and run again")
+        protected: bool
+        @cli.Command(help: "Run it with nothing else from the queues, for benchmarks")
+        alone: bool
+        @cli.Command(value_name: "SIZE", help: "Memory it needs, like 4G. Without this, chonk goes by its last run")
+        memory: Option<str>
+        @cli.Command(positional: true, value_name: "COMMAND", help: "The command, after --")
+        command: Vec<str>
+    }
+    @cli.Command(help: "Show what's running, what's waiting and why")
+    Status {
+        @cli.Command(help: "Print it as JSON")
+        json: bool
+    }
+    @cli.Command(help: "Print a job's output so far")
+    Logs {
+        @cli.Command(positional: true, value_name: "JOB")
+        job: u64
+    }
+    @cli.Command(help: "Show a job's output until it's done and end with its exit code")
+    Wait {
+        @cli.Command(positional: true, value_name: "JOB")
+        job: u64
+    }
+    @cli.Command(help: "Stop a job, or take it out of the queue")
+    Cancel {
+        @cli.Command(positional: true, value_name: "JOB")
+        job: u64
+    }
+    @cli.Command(help: "Start nothing new until `chonk resume`. What's running carries on")
+    Pause
+    @cli.Command(help: "Start jobs again after `chonk pause`")
+    Resume
+    @cli.Command(hidden: true, help: "Used by chonk itself")
+    Daemon
+    @cli.Command(hidden: true, help: "Used by chonk itself")
+    Keep {
+        @cli.Command(positional: true)
+        folder: str
+        @cli.Command(positional: true)
+        grace: u64
+    }
+}
+
+/// Exit code for when chonk itself couldn't do what it was asked, as `env` and `timeout` use it.
+const CHONK_FAILED: u8 = 125
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.ProcSys, LinuxMachine } {
+        let args: Vec<str> = []
+        for arg in std.os.args_bytes() {
+            let text = arg.to_str() catch {
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("chonk: ${std.text.from_utf8_lossy(arg)} isn't valid UTF-8, and chonk would change it")
+                    return CHONK_FAILED
+                }
+            }
+            args.push(text.clone())
+        }
+        let asks_for_help = args.contains("--help") || args.contains("-h")
+        if !args.is_empty() && args[0] == "run" && !args.contains("--") && !asks_for_help {
+            std.sys.Stdio.eprintln("chonk: put the command after --, like: chonk run -- bun test")
+            return CHONK_FAILED
+        }
+        try { obey(cli.parse_versioned<Command>("chonk", VERSION, args)?)? } catch {
+            ClientError.Refused { why } | ClientError.NoDaemon { why } => {
+                std.sys.Stdio.eprintln("chonk: $why")
+                CHONK_FAILED
+            }
+            std.sys.IoError { kind: .BrokenPipe, .. } => 0,
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("chonk: $path: $kind")
+                CHONK_FAILED
+            }
+            // It has its own code for a wrong option, and 0 for --help.
+            u => if cli.report(move u) == 0 { 0 } else { CHONK_FAILED },
+        }
+    }
+}
+
+priv fn obey(move command: Command) -> u8
+    needs {
+        Machine, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Net, std.sys.Unix,
+        std.sys.Poll, std.sys.Stdio, std.sys.ProcSys
+    }
+    fails { ClientError, std.sys.IoError }
+{
+    let home = Home.find()
+    match move command {
+        .Run { queue, protected, alone, memory, command: words } => {
+            return run(home, queue, protected, alone, memory, words)?
+        }
+        .Status { json } => {
+            if ask(home, .Status { job: .None })? is .Status(overview) { show(overview, json)? }
+        }
+        .Logs { job } => {
+            let log = open_log(home, job)?
+            defer std.sys.Fs.close_quiet(move log)
+            let _ = print_from(log, 0)?
+        }
+        .Wait { job } => return follow(home, job)?,
+        .Cancel { job } => { let _ = ask(home, .Cancel { job })? }
+        .Pause => { let _ = ask(home, .Pause { on: true })? }
+        .Resume => { let _ = ask(home, .Pause { on: false })? }
+        .Daemon => serve(home)?,
+        .Keep { folder, grace } => keep(folder, grace)?,
+    }
+    0
+}
+
+priv fn run(home: Home, queue: str, protected: bool, alone: bool, memory: Option<str>, command: Vec<str>) -> u8
+    needs {
+        Machine, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll,
+        std.sys.Stdio
+    }
+    fails { ClientError, std.sys.IoError }
+{
+    if command.is_empty() { fail ClientError.Refused { why: "there's no command after --" } }
+    // A job that uses chonk itself already has its place. Waiting for another one could wait forever.
+    if in_job() { return run_here(command) }
+    let bytes: Option<u64> = .None
+    if memory is .Some(text) {
+        bytes = parse_size(text)
+        if bytes.is_none() { fail ClientError.Refused { why: "--memory takes a size like 4G or 500M, not $text" } }
+    }
+    let wanted = Wanted {
+        ticket: "${std.sys.Process.pid()}-${wall_ms()}",
+        queue: queue.clone(), command: command.clone(), dir: std.path.resolve(".")?, protected, alone, memory: bytes,
+    }
+    let .Submitted { job: id } = ask(home, .Submit { wanted, env: environment() })? else { return CHONK_FAILED }
+    std.sys.Stdio.eprintln("chonk: this is job $id. If you lose it, `chonk wait $id` picks it up again")
+    follow(home, id)?
+}
+
+priv fn environment() -> Vec<str> needs { std.sys.Env, std.sys.Stdio } {
+    let entries: Vec<str> = []
+    for std.sys.EnvEntryBytes { key, value } in std.sys.Env.vars_bytes() {
+        let name = std.text.from_utf8_lossy(key)
+        try { entries.push("${key.to_str()?}=${value.to_str()?}") } catch {
+            std.Malformed { .. } => std.sys.Stdio.eprintln("chonk: the job won't get $name, because it isn't valid UTF-8")
+        }
+    }
+    entries
+}
+
+priv fn run_here(command: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    let c = job_command(command)
+    c.stdout = .Inherit
+    c.stderr = .Inherit
+    let end = try { End.of(std.sys.Process.run_status(c)?.status) } catch { e => not_started(e) }
+    if end is .NotStarted { why } { std.sys.Stdio.eprintln("chonk: $why") }
+    end.exit_code()
+}

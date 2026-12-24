@@ -1,0 +1,6 @@
+namespace chonk
+
+test "a later version has a higher number" {
+    let versions = ["", "0.1.0", "0.1.1", "0.2.0", "0.10.0", "1.0.0"]
+    for i in 1..versions.len() { assert version_number(versions[i]) > version_number(versions[i - 1]) }
+}

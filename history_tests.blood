@@ -1,0 +1,23 @@
+namespace chonk
+
+const LONG_AGO: u64 = 1000
+
+test "a finished run says what a command needs, and a cut-off one can only raise it" {
+    let history = History { next_id: 1, seen: [] }
+    let runs = [(500u64, false, 500u64), (300, false, 500), (900, false, 900), (200, true, 200), (0, true, 200)]
+    for (peak, finished, want) in runs {
+        history.learn("build", peak, finished, LONG_AGO)
+        assert history.peak("build") == .Some(want)
+    }
+    assert history.peak("other") == .None
+}
+
+test "commands nobody runs any more are forgotten" {
+    let history = History { next_id: 1, seen: [] }
+    history.learn("old", 100, true, LONG_AGO)
+    history.learn("recent", 200, true, LONG_AGO + 60 * 24 * HOUR)
+    history.learn("new", 300, true, LONG_AGO + 91 * 24 * HOUR)
+    assert history.peak("old") == .None
+    assert history.peak("recent") == .Some(200)
+    assert history.peak("new") == .Some(300)
+}

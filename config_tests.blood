@@ -1,0 +1,185 @@
+namespace chonk
+
+priv fn settings(config: Config) -> Vec<str> {
+    let Config { memory, cpu, reap, start, keep, queues } = config
+    let all = [
+        "memory.cgroup=${memory.cgroup}",
+        "memory.limit=${memory.limit}",
+        "memory.start_below=${memory.start_below}",
+        "memory.reap_above=${memory.reap_above}",
+        "memory.reap_after=${memory.reap_after}",
+        "memory.critical_above=${memory.critical_above}",
+        "memory.critical_after=${memory.critical_after}",
+        "memory.settle=${memory.settle}",
+        "cpu.hold_above=${cpu.hold_above}",
+        "reap.grace=${reap.grace}",
+        "reap.backoff=${reap.backoff}",
+        "reap.backoff_max=${reap.backoff_max}",
+        "reap.protect_after=${reap.protect_after}",
+        "start.warmup=${start.warmup}",
+        "start.overtake_for=${start.overtake_for}",
+        "keep=$keep",
+    ]
+    for queue in queues {
+        all.push("${queue.name}.priority=${queue.priority}")
+        all.push("${queue.name}.max_jobs=${queue.max_jobs}")
+        all.push("${queue.name}.max_memory=${queue.max_memory}")
+        all.push("${queue.name}.protected=${queue.protected}")
+        all.push("${queue.name}.background=${queue.background}")
+        all.push("${queue.name}.skip_line_under=${queue.skip_line_under}")
+    }
+    all
+}
+
+priv fn changes(text: str) -> str {
+    let config = Config.parse(text) catch { ConfigError { message } => return "error: $message" }
+    let defaults = settings(Config.default())
+    std.text.join(settings(config).filter { setting => !defaults.contains(setting) }, " ")
+}
+
+test "the defaults are the ones we document" {
+    let documented = """
+        keep = "7d"
+        [memory]
+        start_below = 70
+        reap_above = 85
+        reap_after = "1m"
+        critical_above = 90
+        critical_after = "10s"
+        settle = "1m"
+        [cpu]
+        hold_above = 90
+        [reap]
+        grace = "15s"
+        backoff = "1m"
+        backoff_max = "1h"
+        protect_after = 3
+        [start]
+        warmup = "1m"
+        overtake_for = "10m"
+        [queues.heavy]
+        priority = 0
+        [queues.light]
+        priority = 10
+        max_jobs = 8
+        skip_line_under = "2G"
+        """
+    assert changes(documented) == ""
+    assert changes("") == ""
+}
+
+test "a file changes only what it names" {
+    let none: Option<u64> = .None
+    let cases: Vec<(str, str)> = [
+        ("keep = \"500ms\"", "keep=500"),
+        ("[memory]\ncgroup = \"/a/b\"", "memory.cgroup=${Option.Some("/a/b")}"),
+        ("[memory]\nlimit = \"24G\"", "memory.limit=${Option.Some(25769803776u64)}"),
+        ("[memory]\nstart_below = 1", "memory.start_below=1"),
+        ("[memory]\nreap_above = 70", "memory.reap_above=70"),
+        ("[memory]\nreap_after = \"15s\"", "memory.reap_after=15000"),
+        ("[memory]\ncritical_above = 100", "memory.critical_above=100"),
+        ("[memory]\ncritical_after = \"0s\"", "memory.critical_after=0"),
+        ("[memory]\nsettle = \"2m\"", "memory.settle=120000"),
+        ("[memory]\nreap_above = 95\ncritical_above = 95", "memory.reap_above=95 memory.critical_above=95"),
+        ("[cpu]\nhold_above = 50", "cpu.hold_above=50"),
+        ("[reap]\ngrace = \"1s\"", "reap.grace=1000"),
+        ("[reap]\nbackoff = \"2h\"", "reap.backoff=7200000"),
+        ("[reap]\nbackoff_max = \"2d\"", "reap.backoff_max=172800000"),
+        ("[reap]\nprotect_after = 0", "reap.protect_after=0"),
+        ("[start]\nwarmup = \"5s\"", "start.warmup=5000"),
+        ("[start]\novertake_for = \"1h\"", "start.overtake_for=3600000"),
+        ("[queues.light]\nmax_jobs = 2", "light.max_jobs=${Option.Some(2u64)}"),
+        ("[queues.light]\nskip_line_under = \"512M\"", "light.skip_line_under=${Option.Some(536870912u64)}"),
+        ("[queues.heavy]\nprotected = true", "heavy.protected=true"),
+        ("[queues.heavy]\nmax_memory = \"1K\"", "heavy.max_memory=${Option.Some(1024u64)}"),
+        ("[queues.heavy]\npriority = -5", "heavy.priority=-5"),
+        ("[queues.heavy]\nbackground = true", "heavy.protected=true heavy.background=true"),
+        ("[queues.heavy]\nprotected = false\nbackground = true", "heavy.background=true"),
+        ("[queues.heavy]\nbackground = true\nprotected = false", "heavy.background=true"),
+        (
+            "[queues.a-B_2]\nbackground = true",
+            std.text.join([
+                "a-B_2.priority=0",
+                "a-B_2.max_jobs=$none",
+                "a-B_2.max_memory=$none",
+                "a-B_2.protected=true",
+                "a-B_2.background=true",
+                "a-B_2.skip_line_under=$none",
+            ], " "),
+        ),
+    ]
+    for (text, want) in cases { std.test.assert_eq_str(text, changes(text), want) }
+}
+
+test "a mistake names the setting and what it should be" {
+    let time = "a time like \"500ms\", \"15s\", \"1m\", \"1h\" or \"7d\""
+    let size = "a size like \"512M\" or \"24G\""
+    let percentage = "a percentage from 1 to 100, like 85"
+    let folder = "the full path of a folder, like \"/sys/fs/cgroup/work\""
+    let queue_keys = "priority, max_jobs, max_memory, protected, background or skip_line_under"
+    let cases: Vec<(str, str)> = [
+        ("keep = 7", "keep should be $time, not 7"),
+        ("keep = \"7 days\"", "keep should be $time, not \"7 days\""),
+        ("[start]\nwarmup = \"m\"", "start.warmup should be $time, not \"m\""),
+        ("[start]\nwarmup = \"-1m\"", "start.warmup should be $time, not \"-1m\""),
+        ("keep = \"99999999999999999d\"", "keep should be $time, not \"99999999999999999d\""),
+        ("[memory]\nlimit = 24", "memory.limit should be $size, not 24"),
+        ("[memory]\nlimit = \"24\"", "memory.limit should be $size, not \"24\""),
+        ("[memory]\ncgroup = \"a/b\"", "memory.cgroup should be $folder, not \"a/b\""),
+        ("[memory]\nstart_below = 0", "memory.start_below should be $percentage, not 0"),
+        ("[cpu]\nhold_above = 101", "cpu.hold_above should be $percentage, not 101"),
+        ("[cpu]\nhold_above = \"90%\"", "cpu.hold_above should be $percentage, not \"90%\""),
+        ("[memory]\nstart_below = 86", "memory.start_below (86) can't be higher than memory.reap_above (85)"),
+        ("[memory]\nreap_above = 91", "memory.reap_above (91) can't be higher than memory.critical_above (90)"),
+        ("[reap]\nprotect_after = -1", "reap.protect_after should be a whole number, 0 or more, not -1"),
+        ("[queues.light]\nmax_jobs = 0", "queues.light.max_jobs should be a whole number, 1 or more, not 0"),
+        ("[queues.dev]\npriority = 1.5", "queues.dev.priority should be a whole number, not 1.5"),
+        ("[queues.dev]\nprotected = \"yes\"", "queues.dev.protected should be true or false, not \"yes\""),
+        ("[queues.\"my jobs\"]", "a queue can't be named \"my jobs\", use letters, digits, - and _"),
+        ("[queues.\"\"]", "a queue can't be named \"\", use letters, digits, - and _"),
+        ("memory = 5", "memory should be a section, not 5"),
+        ("[queues]\nheavy = 5", "queues.heavy should be a section, not 5"),
+        ("kep = \"7d\"", "there's no setting called kep, expected keep, memory, cpu, reap, start or queues"),
+        ("[cpu]\nhold = 90", "there's no setting called cpu.hold"),
+        ("[reap]\ngrce = 1", "there's no setting called reap.grce"),
+        ("[start]\nwarm = 1", "there's no setting called start.warm"),
+        ("[memory]\nreap_abov = 85", "there's no setting called memory.reap_abov"),
+        ("[queues.light]\nmax = 1", "there's no setting called queues.light.max, expected $queue_keys"),
+    ]
+    for (text, want) in cases { std.test.assert_eq_str(text, changes(text), "error: $want") }
+}
+
+test "a file that isn't TOML says where it went wrong" {
+    let message = changes("[cpu]\nhold_above = = 90")
+    std.test.assert_msg(message.starts_with("error: line 2, column 14: "), message)
+}
+
+test "sizes" {
+    let cases: Vec<(str, Option<u64>)> = [
+        ("1K", .Some(1024)),
+        ("512M", .Some(536870912)),
+        ("1G", .Some(1073741824)),
+        ("1.5G", .Some(1610612736)),
+        ("0.5K", .Some(512)),
+        ("2T", .Some(2199023255552)),
+        ("2GB", .Some(2147483648)),
+        ("2GiB", .Some(2147483648)),
+        ("1024T", .Some(1125899906842624)),
+        ("1025T", .None),
+        ("99999999999999999999999999999T", .None),
+        ("0G", .None),
+        ("", .None),
+        ("G", .None),
+        ("24", .None),
+        ("-1G", .None),
+        ("1.2.3G", .None),
+        (".5G", .None),
+        ("5.G", .None),
+        ("1e3G", .None),
+        ("1 G", .None),
+        ("1Gi", .None),
+        ("1Gx", .None),
+        ("1P", .None),
+    ]
+    for (text, want) in cases { std.test.assert_eq(text, parse_size(text), want) }
+}

@@ -1,0 +1,9 @@
+Package {
+    name: "chonk"
+    entry: "chonk.main"
+    toolchain: "0.0.22"
+    deps: [
+        Dep { name: "toml", source: .Blood }
+    ]
+    ffi: Ffi { symbols: ["fchmod", "fcntl", "prctl", "waitpid"] }
+}

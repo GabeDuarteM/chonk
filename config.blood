@@ -1,0 +1,205 @@
+namespace chonk
+
+@derive(Eq, Show)
+pub struct ConfigError { pub message: str }
+
+priv const DAY: u64 = 24 * HOUR
+priv const GIB: u64 = 1 << 30
+
+/// Nothing real comes near these, and they leave room to add and multiply without running over a u64.
+priv const LONGEST_SPAN: u64 = 36500 * DAY
+priv const LARGEST_SIZE: u64 = 1 << 50
+
+pub fn Config.default() -> Config {
+    Config {
+        memory: MemoryRules {
+            cgroup: .None,
+            limit: .None,
+            start_below: 70,
+            reap_above: 85,
+            reap_after: MINUTE,
+            critical_above: 90,
+            critical_after: 10 * SECOND,
+            settle: MINUTE,
+        },
+        cpu: CpuRules { hold_above: 90 },
+        reap: ReapRules { grace: 15 * SECOND, backoff: MINUTE, backoff_max: HOUR, protect_after: 3 },
+        start: StartRules { warmup: MINUTE, overtake_for: 10 * MINUTE },
+        keep: 7 * DAY,
+        queues: [
+            new_queue("heavy"),
+            Queue { priority: 10, max_jobs: .Some(8), skip_line_under: .Some(2 * GIB), ..new_queue("light") },
+        ],
+    }
+}
+
+/// A queue with no limits.
+fn new_queue(name: str) -> Queue {
+    Queue {
+        name: name.clone(),
+        priority: 0,
+        max_jobs: .None,
+        max_memory: .None,
+        protected: false,
+        background: false,
+        skip_line_under: .None,
+    }
+}
+
+pub fn Config.parse(text: str) -> Config fails { ConfigError } {
+    let document = toml.parse(text) catch {
+        toml.Error { line, col, msg, .. } => fail ConfigError { message: "line $line, column $col: $msg" },
+    }
+    let config = Config.default()
+    for entry in table("the config", document)? {
+        match entry.key {
+            "keep" => config.keep = span("keep", entry.value)?,
+            "memory" | "cpu" | "reap" | "start" => {
+                for setting in table(entry.key, entry.value)? {
+                    read_setting(mut config, "${entry.key}.${setting.key}", setting.value)?
+                }
+            }
+            "queues" => read_queues(mut config.queues, table("queues", entry.value)?)?,
+            _ => fail unknown(entry.key, "keep, memory, cpu, reap, start or queues"),
+        }
+    }
+    let memory = config.memory
+    in_order("memory.start_below", memory.start_below, "memory.reap_above", memory.reap_above)?
+    in_order("memory.reap_above", memory.reap_above, "memory.critical_above", memory.critical_above)?
+    config
+}
+
+priv fn read_setting(mut config: Config, name: str, value: toml.Value) fails { ConfigError } {
+    match name {
+        "memory.cgroup" => config.memory.cgroup = .Some(folder(name, value)?),
+        "memory.limit" => config.memory.limit = .Some(size(name, value)?),
+        "memory.start_below" => config.memory.start_below = percentage(name, value)?,
+        "memory.reap_above" => config.memory.reap_above = percentage(name, value)?,
+        "memory.reap_after" => config.memory.reap_after = span(name, value)?,
+        "memory.critical_above" => config.memory.critical_above = percentage(name, value)?,
+        "memory.critical_after" => config.memory.critical_after = span(name, value)?,
+        "memory.settle" => config.memory.settle = span(name, value)?,
+        "cpu.hold_above" => config.cpu.hold_above = percentage(name, value)?,
+        "reap.grace" => config.reap.grace = span(name, value)?,
+        "reap.backoff" => config.reap.backoff = span(name, value)?,
+        "reap.backoff_max" => config.reap.backoff_max = span(name, value)?,
+        "reap.protect_after" => config.reap.protect_after = count(name, value, 0)?,
+        "start.warmup" => config.start.warmup = span(name, value)?,
+        "start.overtake_for" => config.start.overtake_for = span(name, value)?,
+        _ => fail ConfigError { message: "there's no setting called $name" },
+    }
+}
+
+priv fn read_queues(mut queues: Vec<Queue>, entries: [toml.Entry]) fails { ConfigError } {
+    for entry in entries {
+        if !is_queue_name(entry.key) {
+            fail ConfigError { message: "a queue can't be named \"${entry.key}\", use letters, digits, - and _" }
+        }
+        let name = "queues.${entry.key}"
+        let settings = table(name, entry.value)?
+        let at = queues.find_index { queue => queue.name == entry.key } ?? queues.len()
+        if at == queues.len() { queues.push(new_queue(entry.key)) }
+        read_queue(mut queues[at], name, settings)?
+    }
+}
+
+priv fn read_queue(mut queue: Queue, queue_name: str, entries: [toml.Entry]) fails { ConfigError } {
+    let protected: Option<bool> = .None
+    for entry in entries {
+        let name = "$queue_name.${entry.key}"
+        match entry.key {
+            "priority" => queue.priority = whole_number(name, entry.value)?,
+            "max_jobs" => queue.max_jobs = .Some(count(name, entry.value, 1)?),
+            "max_memory" => queue.max_memory = .Some(size(name, entry.value)?),
+            "protected" => protected = .Some(yes_or_no(name, entry.value)?),
+            "background" => queue.background = yes_or_no(name, entry.value)?,
+            "skip_line_under" => queue.skip_line_under = .Some(size(name, entry.value)?),
+            _ => fail unknown(name, "priority, max_jobs, max_memory, protected, background or skip_line_under"),
+        }
+    }
+    queue.protected = protected ?? queue.background
+}
+
+priv fn is_queue_name(name: str) -> bool {
+    let valid = std.text.skip_bytes(name, 0, { b => std.text.is_ascii_alnum(b) || b == '-' || b == '_' })
+    !name.is_empty() && valid == name.len()
+}
+
+priv fn table(name: str, value: toml.Value) -> [toml.Entry] fails { ConfigError } {
+    if value is .Table(entries) { entries } else { fail expected(name, "a section", value) }
+}
+
+priv fn folder(name: str, value: toml.Value) -> str fails { ConfigError } {
+    if value is .Str(text) && text.starts_with("/") { return text.clone() }
+    fail expected(name, "the full path of a folder, like \"/sys/fs/cgroup/work\"", value)
+}
+
+priv fn yes_or_no(name: str, value: toml.Value) -> bool fails { ConfigError } {
+    if value is .Bool(answer) { answer } else { fail expected(name, "true or false", value) }
+}
+
+priv fn whole_number(name: str, value: toml.Value) -> i64 fails { ConfigError } {
+    if value is .Int(number) { number } else { fail expected(name, "a whole number", value) }
+}
+
+priv fn count(name: str, value: toml.Value, least: i64) -> u64 fails { ConfigError } {
+    if value is .Int(number) && number >= least { return number.to_u64() }
+    fail expected(name, "a whole number, $least or more", value)
+}
+
+priv fn percentage(name: str, value: toml.Value) -> u64 fails { ConfigError } {
+    if value is .Int(number) && number >= 1 && number <= 100 { return number.to_u64() }
+    fail expected(name, "a percentage from 1 to 100, like 85", value)
+}
+
+priv fn size(name: str, value: toml.Value) -> u64 fails { ConfigError } {
+    if value is .Str(text) && parse_size(text) is .Some(bytes) { return bytes }
+    fail expected(name, "a size like \"512M\" or \"24G\"", value)
+}
+
+priv fn span(name: str, value: toml.Value) -> u64 fails { ConfigError } {
+    if value is .Str(text) && parse_span(text) is .Some(length) { return length }
+    fail expected(name, "a time like \"500ms\", \"15s\", \"1m\", \"1h\" or \"7d\"", value)
+}
+
+priv fn expected(name: str, what: str, value: toml.Value) -> ConfigError {
+    ConfigError { message: "$name should be $what, not ${toml.encode_json(value, false)}" }
+}
+
+priv fn unknown(name: str, known: str) -> ConfigError {
+    ConfigError { message: "there's no setting called $name, expected $known" }
+}
+
+priv fn in_order(low_name: str, low: u64, high_name: str, high: u64) fails { ConfigError } {
+    if low > high { fail ConfigError { message: "$low_name ($low) can't be higher than $high_name ($high)" } }
+}
+
+pub fn parse_size(text: str) -> Option<u64> {
+    let digits = std.text.skip_bytes(text, 0, { b => std.text.is_ascii_digit(b) || b == '.' })
+    if digits == 0 || text.byte(0) == '.' || text.byte(digits - 1) == '.' { return .None }
+    let unit: u64 = match text[digits..] {
+        "K" | "KB" | "KiB" => 1 << 10,
+        "M" | "MB" | "MiB" => 1 << 20,
+        "G" | "GB" | "GiB" => 1 << 30,
+        "T" | "TB" | "TiB" => 1 << 40,
+        _ => return .None,
+    }
+    let number = std.num.parse_f64(text[..digits]) catch { std.Malformed { .. } => return .None }
+    // A float too big for a u64 becomes the largest one.
+    let bytes = (number * unit.to_f64()).to_u64()
+    if bytes == 0 || bytes > LARGEST_SIZE { .None } else { .Some(bytes) }
+}
+
+priv fn parse_span(text: str) -> Option<u64> {
+    let digits = std.text.skip_bytes(text, 0, { b => std.text.is_ascii_digit(b) })
+    let unit: u64 = match text[digits..] {
+        "ms" => 1,
+        "s" => SECOND,
+        "m" => MINUTE,
+        "h" => HOUR,
+        "d" => DAY,
+        _ => return .None,
+    }
+    let number = std.num.parse_u64(text[..digits]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if number > LONGEST_SPAN / unit { .None } else { .Some(number * unit) }
+}

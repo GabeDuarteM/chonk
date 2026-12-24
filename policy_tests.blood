@@ -1,0 +1,659 @@
+namespace chonk
+
+const NOW: u64 = 1000 * HOUR
+
+priv fn policy_config() -> Config {
+    Config {
+        memory: MemoryRules {
+            cgroup: .None,
+            limit: .None,
+            start_below: 70,
+            reap_above: 85,
+            reap_after: MINUTE,
+            critical_above: 90,
+            critical_after: 10 * SECOND,
+            settle: MINUTE,
+        },
+        cpu: CpuRules { hold_above: 90 },
+        reap: ReapRules { grace: 10 * SECOND, backoff: MINUTE, backoff_max: HOUR, protect_after: 3 },
+        start: StartRules { warmup: MINUTE, overtake_for: 10 * MINUTE },
+        keep: HOUR,
+        queues: [
+            new_queue("main"),
+            Queue { priority: 5, ..new_queue("urgent") },
+            Queue { skip_line_under: .Some(50), ..new_queue("quick") },
+            Queue { max_jobs: .Some(2), ..new_queue("pair") },
+            Queue { max_memory: .Some(200), ..new_queue("small") },
+            Queue { background: true, ..new_queue("servers") },
+            Queue { protected: true, ..new_queue("safe") },
+        ],
+    }
+}
+
+priv fn queued(id: u64, queue: str) -> Job {
+    Job {
+        id,
+        queue: queue.clone(),
+        stage: .Waiting,
+        submitted: NOW - MINUTE + id,
+        protected: false,
+        alone: false,
+        expected: .Some(100),
+        used: 0,
+        reaps: 0,
+        reaped_at: 0,
+    }
+}
+
+priv fn started(id: u64, queue: str, age: u64) -> Job {
+    Job { stage: .Running { since: NOW - age }, used: 100, ..queued(id, queue) }
+}
+
+priv fn using(used: u64) -> Reading { Reading { pools: [Pool { used, total: 1000 }], cpu: 0 } }
+
+/// What the policy remembers when none of our jobs ran for a while.
+priv fn quiet() -> Trend {
+    let trend = Trend.new()
+    trend.observe(policy_config(), [], using(0), NOW - MINUTE)
+    trend
+}
+
+priv fn decide(jobs: Vec<Job>, reading: Reading) -> Plan {
+    plan(policy_config(), jobs, reading, quiet(), false, NOW)
+}
+
+priv fn hold_of(p: Plan, id: u64) -> Option<Hold> {
+    for wait in p.waiting {
+        if wait.id == id {
+            return .Some(wait.why)
+        }
+    }
+    assert p.start.contains(id)
+    .None
+}
+
+priv struct RoomCase { name: str, used: u64, grown: u64, expected: Option<u64>, want: Option<Hold> }
+
+test "a job starts when the machine has room for it" {
+    let cases = [
+        RoomCase { name: "exactly fits", used: 690, grown: 100, expected: .Some(160), want: .None },
+        RoomCase { name: "one byte over", used: 690, grown: 100, expected: .Some(161), want: .Some(.TooBig) },
+        RoomCase { name: "the other may grow", used: 690, grown: 40, expected: .Some(101), want: .Some(.TooBig) },
+        RoomCase { name: "the other outgrew it", used: 690, grown: 300, expected: .Some(160), want: .None },
+        RoomCase { name: "memory at the line", used: 700, grown: 100, expected: .Some(1), want: .Some(.MemoryHigh) },
+        RoomCase { name: "never seen before", used: 690, grown: 100, expected: .None, want: .None },
+        RoomCase { name: "huge", used: 100, grown: 0, expected: .Some(std.u64.MAX), want: .Some(.TooBig) },
+    ]
+    for c in cases {
+        let jobs: Vec<Job> = [
+            Job { used: c.grown, ..started(1, "main", HOUR) },
+            Job { expected: c.expected, ..queued(2, "main") },
+        ]
+        let got = hold_of(decide(jobs, using(c.used)), 2)
+        std.test.assert_eq(c.name, got, c.want)
+    }
+}
+
+test "a job that waited too long isn't kept waiting by jobs that skip the line" {
+    let quick = Job { expected: .Some(10), ..started(8, "quick", MINUTE) }
+    let huge = Job { expected: .Some(5000), ..queued(1, "main") }
+    assert hold_of(decide([quick.clone(), huge.clone()], using(100)), 1) == .Some(.TooBig)
+    assert decide([quick.clone(), Job { submitted: NOW - 10 * MINUTE, ..huge }], using(100)).start == [1]
+
+    let alone = Job { alone: true, submitted: NOW - 10 * MINUTE, ..queued(1, "main") }
+    let p = decide([quick, alone, Job { expected: .Some(10), ..queued(2, "urgent") }], using(100))
+    assert p.start == []
+    assert hold_of(p, 2) == .Some(.OtherRunsAlone)
+}
+
+test "a busy CPU holds new jobs" {
+    let jobs: Vec<Job> = [started(1, "main", HOUR), queued(2, "main")]
+    assert decide(jobs, Reading { cpu: 89, ..using(100) }).start == [2]
+    assert hold_of(decide(jobs, Reading { cpu: 90, ..using(100) }), 2) == .Some(.CpuBusy)
+}
+
+test "every pool needs room" {
+    let jobs: Vec<Job> = [started(1, "main", HOUR), queued(2, "main")]
+    let full = Reading { pools: [Pool { used: 100, total: 1000 }, Pool { used: 70, total: 100 }], cpu: 0 }
+    assert hold_of(decide(jobs, full), 2) == .Some(.MemoryHigh)
+    let tight = Reading { pools: [Pool { used: 100, total: 1000 }, Pool { used: 10, total: 100 }], cpu: 0 }
+    assert hold_of(decide(jobs, tight), 2) == .Some(.TooBig)
+}
+
+test "a job that starts takes up room for the next one" {
+    let jobs: Vec<Job> = [started(9, "main", HOUR)]
+    for id in 1..=4 {
+        jobs.push(Job { expected: .Some(250), ..queued(id, "main") })
+    }
+    let p = decide(jobs, using(300))
+    assert p.start == [1, 2]
+    assert p.waiting == [Wait { id: 3, why: .TooBig }, Wait { id: 4, why: .TooBig }]
+}
+
+test "with nothing running, the first job in line starts even if it's too big or the CPU is busy" {
+    let big = Job { expected: .Some(5000), ..queued(1, "main") }
+    let busy = Reading { cpu: 100, ..using(690) }
+    let p = decide([big.clone(), queued(2, "main")], busy)
+    assert p.start == [1]
+    assert hold_of(p, 2) == .Some(.CpuBusy)
+
+    assert decide([big.clone()], using(849)).start == [1]
+    assert hold_of(decide([big.clone()], using(850)), 1) == .Some(.MemoryHigh)
+    assert decide([big.clone(), started(3, "servers", HOUR)], busy).start == [1]
+    let stopping = Job { stage: .Stopping, ..queued(3, "main") }
+    assert hold_of(decide([big.clone(), stopping], using(690)), 1) == .Some(.TooBig)
+
+    let backing_off = Job { reaps: 1, reaped_at: NOW - 1, ..queued(1, "main") }
+    assert decide([backing_off, Job { expected: .Some(5000), ..queued(2, "main") }], busy).start == [2]
+}
+
+test "background jobs only skip the memory rules when nothing else runs" {
+    let server = Job { expected: .Some(600), ..queued(1, "servers") }
+    let p = decide([server.clone(), Job { id: 2, ..server.clone() }], using(750))
+    assert p.start == [1]
+    assert hold_of(p, 2) == .Some(.MemoryHigh)
+}
+
+test "a job nobody has seen before gets a minute to grow" {
+    let unseen = Job { expected: .None, ..queued(1, "main") }
+    let p = decide([unseen.clone(), queued(2, "main"), queued(3, "quick")], using(100))
+    assert p.start == [1]
+    assert hold_of(p, 2) == .Some(.WarmingUp)
+
+    let small = Job { expected: .Some(10), ..queued(3, "quick") }
+    assert decide([unseen.clone(), queued(2, "main"), small], using(100)).start == [1, 3]
+
+    let young = Job { expected: .None, ..started(9, "main", MINUTE - 1) }
+    assert hold_of(decide([young, queued(2, "main")], using(100)), 2) == .Some(.WarmingUp)
+    let grown = Job { expected: .None, ..started(9, "main", MINUTE) }
+    assert decide([grown, queued(2, "main")], using(100)).start == [2]
+    assert decide([started(9, "main", 1), unseen], using(100)).start == [1]
+}
+
+test "the line goes by priority, then age, then id" {
+    let jobs: Vec<Job> = [
+        Job { submitted: NOW - 5, ..queued(1, "main") },
+        Job { submitted: NOW - 7, ..queued(4, "main") },
+        Job { submitted: NOW - 7, ..queued(3, "main") },
+        Job { submitted: NOW - 1, ..queued(5, "urgent") },
+    ]
+    assert decide(jobs, using(100)).start == [5, 3, 4, 1]
+    let paused = plan(policy_config(), jobs, using(100), Trend.new(), true, NOW)
+    assert [w.id for w in paused.waiting] == [5, 3, 4, 1]
+}
+
+test "a job that doesn't fit is overtaken for ten minutes" {
+    let big = Job { expected: .Some(800), submitted: NOW - 10 * MINUTE + 1, ..queued(1, "main") }
+    let small = Job { expected: .Some(10), ..queued(3, "quick") }
+    let others: Vec<Job> = [started(9, "main", HOUR), queued(2, "main"), small]
+
+    let early = others.clone()
+    early.push(big.clone())
+    assert decide(early, using(100)).start == [2, 3]
+
+    let late = others.clone()
+    late.push(Job { submitted: NOW - 10 * MINUTE, ..big.clone() })
+    let p = decide(late, using(100))
+    assert p.start == [3]
+    assert hold_of(p, 1) == .Some(.TooBig)
+    assert hold_of(p, 2) == .Some(.BehindEarlier)
+
+    // The time it spent running before a reap isn't waiting.
+    let reaped = others.clone()
+    reaped.push(Job { submitted: NOW - HOUR, reaps: 1, reaped_at: NOW - 2 * MINUTE, ..big })
+    assert decide(reaped, using(100)).start == [2, 3]
+}
+
+test "a job waiting for its own queue or its own backoff holds up nobody" {
+    let old = NOW - HOUR
+    let jobs: Vec<Job> = [
+        started(8, "pair", HOUR),
+        started(9, "pair", HOUR),
+        Job { submitted: old, ..queued(1, "pair") },
+        Job { submitted: old, alone: true, reaps: 1, reaped_at: NOW - 1, ..queued(2, "main") },
+        queued(3, "main"),
+    ]
+    assert decide(jobs, using(200)).start == [3]
+}
+
+test "small jobs skip the line" {
+    let small = Job { expected: .Some(49), ..queued(2, "quick") }
+    let unseen = Job { expected: .None, ..queued(2, "quick") }
+    let young = Job { expected: .None, ..started(9, "main", 1) }
+    let busy = Reading { cpu: 100, ..using(849) }
+    let settling = Trend.new()
+    settling.reaped()
+    for job in [small.clone(), unseen] {
+        assert plan(policy_config(), [young.clone(), job.clone()], busy, settling, false, NOW).start == [2]
+    }
+
+    assert hold_of(decide([small.clone()], using(850)), 2) == .Some(.MemoryHigh)
+    let not_small = Job { expected: .Some(50), ..small.clone() }
+    assert hold_of(decide([young.clone(), not_small], using(100)), 2) == .Some(.WarmingUp)
+    assert hold_of(plan(policy_config(), [small.clone()], using(0), Trend.new(), true, NOW), 2) == .Some(.Paused)
+    let until = NOW - 1 + MINUTE
+    let reaped = Job { reaps: 1, reaped_at: NOW - 1, ..small.clone() }
+    assert hold_of(decide([reaped], using(0)), 2) == .Some(.BackingOff { until })
+    let alone = Job { alone: true, ..started(9, "main", HOUR) }
+    assert hold_of(decide([alone, small], using(0)), 2) == .Some(.OtherRunsAlone)
+}
+
+test "a queue runs no more jobs than it may" {
+    let stopping = Job { stage: .Stopping, ..queued(8, "pair") }
+    let jobs: Vec<Job> = [stopping, queued(1, "pair"), queued(2, "pair"), queued(3, "main")]
+    let p = decide(jobs, using(100))
+    assert p.start == [1, 3]
+    assert hold_of(p, 2) == .Some(.QueueFull)
+}
+
+priv struct ShareCase { name: str, used: u64, grows_to: Option<u64>, expected: Option<u64>, want: Option<Hold> }
+
+test "a queue uses no more memory than it may" {
+    let cases = [
+        ShareCase { name: "fits", used: 50, grows_to: .Some(100), expected: .Some(100), want: .None },
+        ShareCase { name: "will grow", used: 50, grows_to: .Some(101), expected: .Some(100), want: .Some(.QueueFull) },
+        ShareCase { name: "outgrew it", used: 101, grows_to: .Some(50), expected: .Some(100), want: .Some(.QueueFull) },
+        ShareCase { name: "unseen", used: 101, grows_to: .None, expected: .Some(100), want: .Some(.QueueFull) },
+        ShareCase { name: "new one unseen", used: 200, grows_to: .Some(1), expected: .None, want: .None },
+    ]
+    for c in cases {
+        let jobs: Vec<Job> = [
+            Job { used: c.used, expected: c.grows_to, ..started(1, "small", HOUR) },
+            Job { expected: c.expected, ..queued(2, "small") },
+        ]
+        std.test.assert_eq(c.name, hold_of(decide(jobs, using(200)), 2), c.want)
+    }
+
+    let stopping = Job { stage: .Stopping, used: 101, ..queued(1, "small") }
+    assert hold_of(decide([stopping, queued(2, "small")], using(200)), 2) == .Some(.QueueFull)
+}
+
+test "a big job that waited too long for its queue's memory gets it before smaller ones" {
+    let big = Job { expected: .Some(180), ..queued(1, "small") }
+    let jobs: Vec<Job> = [started(9, "small", HOUR), big, queued(2, "small"), queued(3, "main")]
+    assert decide(jobs, using(100)).start == [2, 3]
+    jobs[1].submitted = NOW - 10 * MINUTE
+    let p = decide(jobs, using(100))
+    assert p.start == [3]
+    assert hold_of(p, 2) == .Some(.BehindEarlier)
+
+    // Holding back the others doesn't help it when the one in its way was there first.
+    let older = jobs.map { j => if j.id == 9 { Job { id: 0, ..j.clone() } } else { j.clone() } }
+    assert decide(older, using(100)).start == [2, 3]
+
+    let config = policy_config()
+    config.queues.push(Queue { background: true, max_memory: .Some(200), ..new_queue("services") })
+    for j in mut jobs { if j.queue == "small" { j.queue = "services" } }
+    assert plan(config, jobs, using(100), quiet(), false, NOW).start == [2, 3]
+}
+
+test "a job bigger than its queue may use still runs, by itself" {
+    let big = Job { expected: .Some(300), ..queued(1, "small") }
+    let p = decide([big.clone(), queued(2, "small"), started(9, "main", HOUR)], using(100))
+    assert p.start == [1]
+    assert hold_of(p, 2) == .Some(.QueueFull)
+    assert hold_of(decide([big, started(8, "small", HOUR)], using(100)), 1) == .Some(.QueueFull)
+}
+
+test "an alone job waits for the others and holds back the ones behind it" {
+    let alone = Job { alone: true, ..queued(2, "main") }
+    let small = Job { expected: .Some(10), ..queued(4, "quick") }
+    let waiting: Vec<Job> = [queued(1, "main"), alone.clone(), queued(3, "main"), small.clone(), queued(5, "servers")]
+    let p = decide(waiting, using(100))
+    assert p.start == [1]
+    assert hold_of(p, 2) == .Some(.WaitingToBeAlone)
+    for id in 3..=5 {
+        assert hold_of(p, id) == .Some(.OtherRunsAlone)
+    }
+
+    let stopping = Job { stage: .Stopping, ..queued(9, "main") }
+    assert hold_of(decide([alone.clone(), stopping], using(100)), 2) == .Some(.WaitingToBeAlone)
+
+    // It can't start while memory is high, so there's no point in holding back the small ones.
+    let jobs: Vec<Job> = [alone, small, started(9, "main", HOUR)]
+    assert decide(jobs, using(750)).start == [4]
+    // Unless it waited too long, because the small ones may be what keeps memory high.
+    jobs[0].submitted = NOW - 10 * MINUTE
+    let settling = quiet()
+    settling.reaped()
+    let p = plan(policy_config(), jobs, using(750), settling, false, NOW)
+    assert p.start == []
+    assert hold_of(p, 2) == .Some(.WaitingToBeAlone)
+}
+
+test "an alone job waits a moment after the last job, even one that came and went between two readings" {
+    let alone: Vec<Job> = [Job { alone: true, ..queued(1, "main") }]
+    let trend = quiet()
+    trend.started(policy_config(), "servers")
+    assert plan(policy_config(), alone, using(100), trend, false, NOW).start == [1]
+    trend.started(policy_config(), "main")
+    assert hold_of(plan(policy_config(), alone, using(100), trend, false, NOW), 1) == .Some(.WaitingToBeAlone)
+    trend.observe(policy_config(), alone, using(100), NOW)
+    assert hold_of(plan(policy_config(), alone, using(100), trend, false, NOW + 4999), 1) == .Some(.WaitingToBeAlone)
+    assert plan(policy_config(), alone, using(100), trend, false, NOW + 5000).start == [1]
+}
+
+test "only background jobs run next to an alone job" {
+    let alone = Job { alone: true, ..queued(1, "main") }
+    let unseen = Job { expected: .None, ..started(9, "servers", SECOND) }
+    assert decide([alone.clone(), unseen], using(100)).start == [1]
+    let p = decide([alone, queued(2, "main"), queued(3, "servers"), started(9, "servers", HOUR)], using(100))
+    assert p.start == [1, 3]
+    assert hold_of(p, 2) == .Some(.OtherRunsAlone)
+}
+
+test "a paused queue starts nothing, but still reaps" {
+    let trend = Trend.new()
+    trend.observe(policy_config(), [], using(950), NOW - MINUTE)
+    let jobs: Vec<Job> = [started(1, "main", HOUR), started(2, "main", MINUTE), queued(3, "main")]
+    let p = plan(policy_config(), jobs, using(950), trend, true, NOW)
+    assert p == Plan { start: [], reap: .Some(2), waiting: [Wait { id: 3, why: .Paused }] }
+}
+
+@derive(Copy)
+priv struct Look { at: u64, used: u64, stopping: bool, reaps: bool }
+
+test "memory has to stay high for a while before a job is reaped" {
+    let stories: Vec<Vec<Look>> = [
+        [
+            Look { at: 0, used: 851, stopping: false, reaps: false },
+            Look { at: 59, used: 851, stopping: false, reaps: false },
+            Look { at: 60, used: 851, stopping: false, reaps: true },
+        ],
+        [
+            Look { at: 0, used: 900, stopping: false, reaps: false },
+            Look { at: 50, used: 850, stopping: false, reaps: false },
+            Look { at: 51, used: 900, stopping: false, reaps: false },
+            Look { at: 110, used: 900, stopping: false, reaps: false },
+            Look { at: 111, used: 900, stopping: false, reaps: true },
+        ],
+        [
+            Look { at: 0, used: 901, stopping: false, reaps: false },
+            Look { at: 9, used: 901, stopping: false, reaps: false },
+            Look { at: 10, used: 901, stopping: false, reaps: true },
+        ],
+        // A job that's stopping gets the time to free its memory.
+        [
+            Look { at: 0, used: 950, stopping: false, reaps: false },
+            Look { at: 10, used: 950, stopping: true, reaps: false },
+            Look { at: 100, used: 950, stopping: true, reaps: false },
+            Look { at: 101, used: 950, stopping: false, reaps: false },
+            Look { at: 111, used: 950, stopping: false, reaps: true },
+        ],
+    ]
+    let jobs: Vec<Job> = [started(1, "main", HOUR), started(2, "main", MINUTE)]
+    for story in stories {
+        let trend = Trend.new()
+        for look in story {
+            let now = NOW + look.at * SECOND
+            let stopping: Vec<Job> = if look.stopping { [Job { stage: .Stopping, ..queued(9, "main") }] } else { [] }
+            trend.observe(policy_config(), stopping, using(look.used), now)
+            let p = plan(policy_config(), jobs, using(look.used), trend, false, now)
+            std.test.assert_eq("at ${look.at}s", p.reap.is_some(), look.reaps)
+        }
+    }
+}
+
+priv struct ReapCase { name: str, jobs: Vec<Job>, want: Option<u64> }
+
+test "the newest job that may be reaped goes" {
+    let old = started(1, "main", HOUR)
+    let cases = [
+        ReapCase {
+            name: "newest",
+            jobs: [started(2, "main", 5), old.clone(), started(3, "main", 9)],
+            want: .Some(2),
+        },
+        ReapCase { name: "started together", jobs: [old.clone(), started(2, "main", HOUR)], want: .Some(2) },
+        ReapCase { name: "only the oldest", jobs: [old.clone(), queued(2, "main")], want: .None },
+        ReapCase {
+            name: "protected",
+            jobs: [
+                old.clone(),
+                started(2, "main", MINUTE),
+                Job { protected: true, ..started(3, "main", 9) },
+                started(4, "safe", 8),
+                Job { reaps: 3, ..started(5, "main", 7) },
+            ],
+            want: .Some(2),
+        },
+        ReapCase { name: "2 reaps", jobs: [old.clone(), Job { reaps: 2, ..started(2, "main", 7) }], want: .Some(2) },
+        ReapCase { name: "older server", jobs: [started(2, "servers", 2 * HOUR), old.clone()], want: .Some(2) },
+        ReapCase { name: "only a server", jobs: [started(2, "servers", HOUR)], want: .Some(2) },
+    ]
+    let trend = Trend.new()
+    trend.observe(policy_config(), [], using(950), NOW - MINUTE)
+    for c in cases {
+        std.test.assert_eq(c.name, plan(policy_config(), c.jobs, using(950), trend, false, NOW).reap, c.want)
+    }
+}
+
+test "after a reap, memory has to stay low for a minute" {
+    let trend = Trend.new()
+    trend.reaped()
+    let looks = [
+        (0u64, 100u64, true, Option.Some(Hold.Settling)),
+        (20, 100, true, .Some(.Settling)),
+        (21, 100, false, .Some(.Settling)),
+        (70, 100, false, .Some(.Settling)),
+        (75, 700, false, .Some(.MemoryHigh)),
+        (76, 100, false, .Some(.Settling)),
+        (135, 100, false, .Some(.Settling)),
+        (136, 100, false, .None),
+        (137, 700, false, .Some(.MemoryHigh)),
+        (138, 100, false, .None),
+    ]
+    for (at, used, stopping, want) in looks {
+        let now = NOW + at * SECOND
+        let other = if stopping { Job { stage: .Stopping, ..queued(9, "main") } } else { started(9, "main", HOUR) }
+        let jobs: Vec<Job> = [other, queued(1, "main")]
+        trend.observe(policy_config(), jobs, using(used), now)
+        std.test.assert_eq("at ${at}s", hold_of(plan(policy_config(), jobs, using(used), trend, false, now), 1), want)
+        // On a machine that never gets that low, a job on its own would wait forever.
+        assert plan(policy_config(), [queued(1, "main")], using(used), trend, false, now).start == [1]
+    }
+}
+
+test "only a reap makes the others wait for memory to calm down, not a cancel" {
+    let trend = quiet()
+    trend.observe(policy_config(), [Job { stage: .Stopping, ..queued(9, "main") }], using(100), NOW)
+    let jobs: Vec<Job> = [started(8, "main", HOUR), queued(1, "main")]
+    assert plan(policy_config(), jobs, using(100), trend, false, NOW).start == [1]
+    trend.reaped()
+    assert hold_of(plan(policy_config(), jobs, using(100), trend, false, NOW), 1) == .Some(.Settling)
+}
+
+test "every reap doubles the wait, up to an hour" {
+    for (reaps, minutes) in [(1u64, 1u64), (2, 2), (3, 4), (6, 32), (7, 60), (1000, 60)] {
+        let job = Job { reaps, reaped_at: NOW, ..queued(1, "main") }
+        let until = NOW + minutes * MINUTE
+        let early = plan(policy_config(), [job.clone()], using(0), Trend.new(), false, until - 1)
+        std.test.assert_eq("$reaps reaps", hold_of(early, 1), .Some(.BackingOff { until }))
+        assert plan(policy_config(), [job], using(0), Trend.new(), false, until).start == [1]
+    }
+}
+
+test "a job whose queue left the config runs in a plain one" {
+    let jobs: Vec<Job> = [queued(1, "gone"), queued(2, "urgent"), queued(3, "main"), queued(4, "gone")]
+    assert decide(jobs, using(0)).start == [2, 1, 3, 4]
+}
+
+priv struct FakeJob {
+    job: Job
+    work: u64
+    done: u64
+    peak: u64
+    cleanup: u64
+}
+
+@derive(Copy)
+priv struct FakeLoad { memory: u64, cpu: u64, until: u64, calm: bool }
+
+@derive(Copy)
+priv struct Tally { reaps: u64, alone: u64, most_at_once: u64 }
+
+priv fn FakeJob.is_server(f: FakeJob) -> bool { f.job.queue == "servers" }
+priv fn FakeJob.is_active(f: FakeJob) -> bool { f.job.stage != .Waiting }
+
+priv fn random_job(mut rng: std.rand.Rng, id: u64) -> FakeJob {
+    let names = ["main", "main", "urgent", "quick", "quick", "pair", "small", "safe", "gone"]
+    let server = id % 15 == 0
+    let peak = if server {
+        10 + rng.below(50)
+    } else if rng.below(10) == 0 {
+        700 + rng.below(250)
+    } else {
+        5 + rng.below(400)
+    }
+    let expected: Option<u64> = match rng.below(3) {
+        0 => .None,
+        1 => .Some(peak),
+        _ => .Some(peak / 4),
+    }
+    FakeJob {
+        job: Job {
+            submitted: NOW + rng.below(HOUR),
+            alone: !server && rng.below(10) == 0,
+            protected: rng.below(15) == 0,
+            expected,
+            ..queued(id, if server { "servers" } else { names[rng.below(names.len())] })
+        },
+        work: 5 + rng.below(600),
+        done: 0,
+        peak,
+        cleanup: 0,
+    }
+}
+
+priv fn FakeLoad.move_on(mut load: FakeLoad, mut rng: std.rand.Rng, now: u64) {
+    if now < load.until {
+        return
+    }
+    load.calm = !load.calm
+    load.memory = rng.below(if load.calm { 100 } else { 800 })
+    load.cpu = rng.below(if load.calm { 50 } else { 101 })
+    load.until = now + (3 + rng.below(5)) * MINUTE
+}
+
+priv fn FakeJob.live(mut f: FakeJob, now: u64) -> bool {
+    match f.job.stage {
+        .Waiting => {}
+        .Running { .. } => {
+            if f.done == f.work {
+                return f.is_server()
+            }
+            f.done += 1
+            f.job.used = f.peak * f.done / f.work
+        }
+        .Stopping => {
+            f.cleanup -= 1
+            if f.cleanup == 0 {
+                f.job = Job { stage: .Waiting, used: 0, reaps: f.job.reaps + 1, reaped_at: now, ..f.job.clone() }
+                f.done = 0
+            }
+        }
+    }
+    true
+}
+
+priv fn check_reap(label: str, jobs: Vec<FakeJob>, id: u64) needs { std.test.Asserts } {
+    let .Some(target) = jobs.find({ f => f.job.id == id }) else { return std.test.fail_msg("$label: no such job") }
+    let .Running { since } = target.job.stage else { return std.test.fail_msg("$label: reaps an idle job") }
+    let protected = target.job.protected || target.job.queue == "safe" || target.job.reaps >= 3
+    std.test.assert_msg(!protected, "$label: reaps a protected job")
+    std.test.assert_msg(!jobs.any({ f => f.job.stage == .Stopping }), "$label: reaps while another job is stopping")
+    let has_older = jobs.any { f =>
+        !f.is_server() && f.job.stage is .Running { since: other } && (other < since || other == since && f.job.id < id)
+    }
+    std.test.assert_msg(target.is_server() || has_older, "$label: reaps the oldest job")
+}
+
+priv fn check_running(label: str, jobs: Vec<FakeJob>, start: Vec<u64>) needs { std.test.Asserts } {
+    let busy = jobs.count { f => f.is_active() && !f.is_server() }
+    let alone = jobs.any { f => f.is_active() && f.job.alone }
+    std.test.assert_msg(!alone || busy == 1, "$label: an alone job has company")
+    let pair = jobs.count { f => f.is_active() && f.job.queue == "pair" }
+    std.test.assert_msg(pair <= 2, "$label: too many jobs in pair")
+
+    let small = jobs.filter { f => f.is_active() && f.job.queue == "small" }
+    if small.len() > 1 && small.any({ f => start.contains(f.job.id) }) {
+        let memory = 0u64
+        for f in small {
+            memory += std.num.max(f.job.used, f.job.expected ?? 0)
+        }
+        std.test.assert_msg(memory <= 200, "$label: too much memory in small")
+    }
+}
+
+priv fn simulate(seed: u64, mut tally: Tally) needs { std.test.Asserts } {
+    let config = policy_config()
+    let rng = std.rand.seeded(seed)
+    let coming: Vec<FakeJob> = []
+    for id in 1..=60 {
+        coming.push(random_job(mut rng, id))
+    }
+    let jobs: Vec<FakeJob> = []
+    let load = FakeLoad { memory: 0, cpu: 0, until: 0, calm: false }
+    let trend = Trend.new()
+    let now = NOW
+    while !coming.is_empty() || jobs.any({ f => !f.is_server() }) {
+        now += SECOND
+        let label = "seed $seed, second ${(now - NOW) / SECOND}"
+        if now > NOW + 48 * HOUR {
+            return std.test.fail_msg("$label: ${jobs.len()} jobs never finished")
+        }
+
+        jobs.append_cloned(coming.filter { f => f.job.submitted <= now })
+        coming.retain { f => f.job.submitted > now }
+        load.move_on(mut rng, now)
+        let used = load.memory
+        let left: Vec<FakeJob> = []
+        for f in move jobs {
+            if f.live(now) {
+                used += f.job.used
+                left.push(move f)
+            }
+        }
+        jobs = move left
+
+        let reading = Reading { cpu: load.cpu, ..using(std.num.min(used, 1000)) }
+        let known = jobs.map { f => f.job.clone() }
+        trend.observe(config, known, reading, now)
+        let p = plan(config, known, reading, trend, false, now)
+
+        if p.reap is .Some(id) {
+            check_reap(label, jobs, id)
+        }
+        for f in mut jobs {
+            let starts = p.start.contains(f.job.id)
+            let waits = p.waiting.any { wait => wait.id == f.job.id }
+            let planned = if f.is_active() { !starts && !waits } else { starts != waits }
+            std.test.assert_msg(planned, "$label: job ${f.job.id} is planned wrong")
+            if starts {
+                f.job.stage = .Running { since: now }
+                if f.job.alone {
+                    tally.alone += 1
+                }
+            }
+            if p.reap == .Some(f.job.id) {
+                f.job.stage = .Stopping
+                f.cleanup = 1 + rng.below(10)
+                trend.reaped()
+                tally.reaps += 1
+            }
+        }
+        check_running(label, jobs, p.start)
+        tally.most_at_once = std.num.max(tally.most_at_once, jobs.count { f => f.is_active() })
+    }
+}
+
+test "random jobs on a busy machine all finish, and no plan breaks a rule" {
+    let tally = Tally { reaps: 0, alone: 0, most_at_once: 0 }
+    for seed in 0..20 {
+        simulate(seed, mut tally)
+    }
+    // Without these, the checks above would have had nothing to look at.
+    assert tally.reaps > 20
+    assert tally.alone > 20
+    assert tally.most_at_once > 5
+}

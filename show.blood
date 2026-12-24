@@ -1,0 +1,113 @@
+namespace chonk
+
+pub fn show(overview: Overview, json: bool) needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    if json {
+        std.sys.Stdio.write_out(std.json.encode(overview))?
+        std.sys.Stdio.write_out("\n")?
+        return
+    }
+    std.sys.Stdio.write_out(status_text(overview, wall_ms()))?
+}
+
+pub fn status_text(overview: Overview, now: u64) -> str {
+    let rows: Vec<Vec<str>> = [["JOB", "QUEUE", "STATE", "TIME", "MEMORY", "COMMAND"]]
+    for line in overview.jobs { rows.push(row(line, now)) }
+    let text = if overview.jobs.is_empty() { "No jobs yet.\n" } else { columns(rows) }
+    let used = size_text(overview.memory.used)
+    let total = size_text(overview.memory.total)
+    text.push("\nMemory $used of $total (${overview.memory.percent()}%), CPU ${overview.cpu}%\n")
+    if overview.paused { text.push("Paused: nothing new starts until `chonk resume`\n") }
+    if overview.problem is .Some(problem) { text.push("Problem: $problem\n") }
+    text
+}
+
+priv fn row(line: Line, now: u64) -> Vec<str> {
+    let (state, since, until) = match line.progress {
+        .None => ("starting", line.order.submitted, now),
+        .Some(p) => match p.phase {
+            .Waiting => ("waiting", line.order.submitted, now),
+            .Running { since } => ("running", since, now),
+            .Stopping => ("stopping", line.order.submitted, now),
+            .Done { started, at, end } => (end_text(end), started ?? at, at),
+        },
+    }
+    let running = line.progress is .Some(Progress { phase: .Running { .. }, .. })
+    let memory = if running {
+        size_text(line.used)
+    } else if line.expected is .Some(e) {
+        "~${size_text(e)}"
+    } else {
+        ""
+    }
+    let command = std.text.join(line.order.wanted.command, " ").replace("\n", " ")
+    if line.waiting_for is .Some(why) { command.push("  (${why.text(now)})") }
+    let time = span_text(until.saturating_sub(since))
+    ["${line.order.id}", line.order.wanted.queue.clone(), state.clone(), time, memory, command]
+}
+
+priv fn end_text(end: End) -> str {
+    match end {
+        .Exited { code } => if code == 0 { "ok" } else { "failed ($code)" },
+        .Killed { signal } => "killed ($signal)",
+        .Cancelled => "cancelled",
+        .Interrupted => "interrupted",
+        .NotStarted { .. } => "not started",
+    }
+}
+
+priv fn columns(rows: Vec<Vec<str>>) -> str {
+    let widths: Vec<u64> = [0 for _ in rows[0]]
+    for r in rows {
+        for i in 0..r.len() { widths[i] = std.num.max(widths[i], r[i].len()) }
+    }
+    let text = ""
+    for r in rows {
+        for i in 0..r.len() {
+            text.push(r[i])
+            if i + 1 < r.len() {
+                for _ in r[i].len()..widths[i] + 2 { text.push(" ") }
+            }
+        }
+        text.push("\n")
+    }
+    text
+}
+
+/// Why a job waits, in the words `chonk status` and `chonk run` show.
+pub fn Hold.text(h: Hold, now: u64) -> str {
+    match h {
+        .Paused => "chonk is paused",
+        .ConfigBroken => "chonk's config has a mistake, see `chonk status`",
+        .MemoryUnknown => "can't read how full the memory is, see `chonk status`",
+        .MemoryHigh => "memory is too full",
+        .Settling => "memory was just too full, waiting for it to calm down",
+        .CpuBusy => "the CPU is busy",
+        .WarmingUp => "seeing how much memory the last job needs",
+        .TooBig => "not enough free memory for this job yet",
+        .BackingOff { until } => {
+            let left = span_text(until - std.num.min(now, until))
+            "it was stopped to free memory, trying again in $left"
+        }
+        .QueueFull => "its queue is full",
+        .BehindEarlier => "an earlier job goes first",
+        .WaitingToBeAlone => "waiting for the other jobs to finish, since it runs alone",
+        .OtherRunsAlone => "another job needs to run alone",
+    }
+}
+
+pub fn span_text(ms: u64) -> str {
+    let seconds = (ms + 999) / 1000
+    if seconds < 60 { return "${seconds}s" }
+    let minutes = seconds / 60
+    if minutes < 60 { return "${minutes}m${seconds % 60}s" }
+    let hours = minutes / 60
+    if hours < 24 { return "${hours}h${minutes % 60}m" }
+    "${hours / 24}d${hours % 24}h"
+}
+
+pub fn size_text(bytes: u64) -> str {
+    let megabytes = bytes / 1048576
+    if megabytes < 1024 { return "${megabytes}M" }
+    let tenths = bytes / 107374182
+    "${tenths / 10}.${tenths % 10}G"
+}

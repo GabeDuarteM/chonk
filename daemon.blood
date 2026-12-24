@@ -1,0 +1,474 @@
+namespace chonk
+
+const TICK_NS: u64 = 250000000
+const LOOK_EVERY: u64 = SECOND
+const CLEAN_UP_EVERY: u64 = HOUR
+/// How long an order may take to show up in a job's progress before it's given again.
+const ORDER_PATIENCE: u64 = 3 * SECOND
+/// How long a new keeper has to show up. Longer than it ever needs, since the machine may be overloaded.
+const KEEPER_PATIENCE: u64 = MINUTE
+/// Short, because nothing else happens while a caller is being answered.
+const CALLER_PATIENCE_NS: u64 = 1000000000
+const SHOWN_FINISHED: u64 = 10
+const NOTICEABLE_CPU: u64 = 20
+
+@derive(Copy)
+priv struct Told { stage: Stage, at: u64 }
+
+priv struct Active {
+    order: Order
+    folder: str
+    key: str
+    progress: Option<Progress>
+    /// The last order, until its progress shows it.
+    told: Option<Told>
+    cancel_soon: bool
+    used: u64
+    peak: u64
+}
+
+priv struct Daemon {
+    home: Home
+    program: str
+    /// `.None` when there hasn't been a good one since the daemon started.
+    config: Option<Config>
+    config_path: str
+    config_text: str
+    /// What the user has to fix, if anything.
+    problem: Option<str>
+    history: History
+    /// The job each ticket got.
+    tickets: Map<str, u64>
+    jobs: Vec<Active>
+    trend: Trend
+    /// `.None` when the last look failed.
+    reading: Option<Reading>
+    waits: Vec<Wait>
+    paused: bool
+    looked_at: u64
+    cleaned_at: u64
+}
+
+pub fn serve(home: Home)
+    needs {
+        Machine, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Net, std.sys.Unix,
+        std.sys.Poll, std.sys.ProcSys
+    }
+    fails { std.sys.IoError }
+{
+    std.sys.Fs.make_dir_all(home.root)?
+    // Logs can hold secrets, so nobody else gets to look in.
+    Machine.make_private(home.root)?
+    std.sys.Fs.make_dir_all(home.file("jobs"))?
+    let lock = std.sys.Fs.open(home.file("lock"), .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch { std.sys.IoError { .. } => return }
+    std.sys.Fs.truncate(lock, 0)?
+    std.sys.Fs.write_all(lock, "${std.sys.Process.pid()}\n")?
+
+    // A shell that starts something in the background has it ignore these, and every job would inherit that.
+    for signal in [std.sys.Signal.Int, std.sys.Signal.Quit] {
+        let _ = std.sys.ProcSys.signal(signal.number(), std.os.SIG_DFL)
+    }
+
+    let socket_path = home.file("socket")
+    std.sys.Fs.remove(socket_path) ?? ()
+    let listener = std.sys.Unix.listen_with_mode(socket_path, 64, 384)?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let watcher = std.sys.Signals.open([.Term, .Int, .Hup])?
+    defer { std.sys.Signals.close(move watcher) ?? () }
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+
+    let d = Daemon.open(home)?
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        d.tick(wall_ms())
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(TICK_NS))?
+        let signal = std.sys.Signals.try_recv(watcher)?
+        if signal is .Some(.Term) | .Some(.Int) { return }
+        loop {
+            let client = std.sys.Unix.accept(listener) catch { std.sys.IoError { .. } => break }
+            defer std.sys.Net.close_quiet(move client)
+            let carry_on = d.answer(client) catch { std.sys.IoError { .. } => true }
+            if !carry_on { return }
+        }
+    }
+}
+
+priv fn Daemon.open(home: Home) -> Daemon
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError }
+{
+    let d = Daemon {
+        home: home.clone(),
+        program: std.sys.Process.self_path()?,
+        config: .None,
+        config_path: config_path(),
+        config_text: "",
+        problem: .None,
+        history: load<History>(home.file("history.json")) ?? History { next_id: 1, seen: [] },
+        tickets: Map.new(),
+        jobs: [],
+        trend: Trend.new(),
+        reading: .None,
+        waits: [],
+        paused: std.sys.Fs.exists(home.file("paused"))?,
+        looked_at: 0,
+        cleaned_at: 0,
+    }
+    for id in job_ids(home)? {
+        d.history.next_id = std.num.max(d.history.next_id, id + 1)
+        let folder = home.job(id)
+        let .Some(order) = load_order(folder) else { continue }
+        d.tickets.insert(order.wanted.ticket.clone(), id)
+        let progress = load_progress(folder)
+        let done = if progress is .Some(p) { p.phase is .Done { .. } } else { false }
+        if !done { d.jobs.push(Active.new(order, folder, progress)) }
+    }
+    d
+}
+
+priv fn Active.new(order: Order, folder: str, progress: Option<Progress>) -> Active needs { std.sys.Fs } {
+    Active {
+        order: order.clone(), folder: folder.clone(), key: command_key(order.wanted.dir, order.wanted.command),
+        progress: progress.clone(), told: .None, cancel_soon: false, used: 0, peak: 0,
+    }
+}
+
+priv fn job_ids(home: Home) -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ids: Vec<u64> = []
+    for entry in std.sys.Fs.list(home.file("jobs"))? {
+        let id: Option<u64> = try { .Some(std.num.parse_u64(entry.name)?) } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow => .None,
+        }
+        if id is .Some(n) { ids.push(n) }
+    }
+    ids.sort()
+    ids
+}
+
+/// Can't fail, because whatever is wrong with one job or the disk shouldn't stop the daemon from watching the memory.
+priv fn Daemon.tick(mut d: Daemon, now: u64) needs { Machine, std.sys.Fs } {
+    while Machine.collect_child().is_some() {}
+    let changed = d.catch_up(now)
+    let look = now >= d.looked_at + LOOK_EVERY || now < d.looked_at
+    if !look && !changed { return }
+    if look {
+        d.looked_at = now
+        d.reload_config()
+    }
+    let .Some(config) = d.config else {
+        d.waits = [Wait { id: j.order.id, why: .ConfigBroken } for j in d.jobs]
+        return
+    }
+    if look { d.look(config.memory) }
+    if now >= d.cleaned_at + CLEAN_UP_EVERY {
+        d.cleaned_at = now
+        d.forget_old_jobs(config.keep, now)
+    }
+    let jobs = d.jobs_for_policy(now)
+    let .Some(reading) = d.reading else {
+        d.waits = [Wait { id: j.id, why: .MemoryUnknown } for j in jobs]
+        return
+    }
+    if look { d.trend.observe(config, jobs, reading, now) }
+    let plan = plan(config, jobs, reading, d.trend, d.paused, now)
+    for j in mut d.jobs {
+        if plan.start.contains(j.order.id) {
+            if j.order.wanted.alone && reading.cpu >= NOTICEABLE_CPU {
+                j.note("isn't really alone, other programs use ${reading.cpu}% of the CPU")
+            }
+            j.tell(START, .Running { since: now }, now)
+            d.trend.started(config, j.order.wanted.queue)
+        }
+        if plan.reap == .Some(j.order.id) {
+            j.note("was stopped to free memory and is back in the queue")
+            j.tell(REAP, .Stopping, now)
+            d.trend.reaped()
+        }
+    }
+    d.waits = plan.waiting
+}
+
+priv fn Daemon.catch_up(mut d: Daemon, now: u64) -> bool needs { Machine, std.sys.Fs } {
+    let changed = false
+    let finished: Vec<u64> = []
+    for j in mut d.jobs {
+        let progress = j.read_progress(now)
+        if progress == j.progress { continue }
+        changed = true
+        j.told = .None
+        let reaped = if progress is .Some(p) && j.progress is .Some(before) { p.reaps > before.reaps } else { false }
+        if reaped {
+            d.history.learn(j.key, j.peak, false, now)
+            j.peak = 0
+        }
+        j.progress = progress
+        if j.cancel_soon {
+            j.cancel_soon = false
+            j.tell(CANCEL, .Stopping, now)
+        }
+        if j.progress is .Some(Progress { phase: .Done { end, started, .. }, .. }) {
+            if started.is_some() { d.history.learn(j.key, j.peak, end == .Exited { code: 0 }, now) }
+            finished.push(j.order.id)
+        }
+    }
+    if !finished.is_empty() { d.jobs.retain { j => !finished.contains(j.order.id) } }
+    if changed { d.save_history() ?? () }
+    changed
+}
+
+priv fn Active.read_progress(j: Active, now: u64) -> Option<Progress> needs { Machine, std.sys.Fs } {
+    let before = load_progress(j.folder)
+    let alive = if before is .Some(p) {
+        p.phase is .Done { .. } || p.keeper.is_alive()
+    } else {
+        now < j.order.submitted + KEEPER_PATIENCE
+    }
+    if alive { return before }
+    // It may have finished between the two looks, so only a second one counts.
+    let last = load_progress(j.folder) ?? Progress {
+        keeper: Process { pid: 0, birth: 0 }, main: .None, phase: .Waiting, reaps: 0, reaped_at: 0,
+    }
+    if !(last.phase is .Done { .. }) {
+        let started: Option<u64> = if last.phase is .Running { since } { .Some(since) } else { .None }
+        last.phase = .Done { started, at: now, end: .Interrupted }
+        // Without its keeper nobody would ever stop these. The command may have cleared its environment, and what it
+        // left behind isn't under it anymore, so neither way finds everything.
+        if last.main is .Some(main) && main.is_alive() {
+            for pid in Machine.descendants(main.pid) { Machine.send(pid, SIGKILL) }
+            Machine.send(main.pid, SIGKILL)
+        }
+        for pid in Machine.with_env(job_mark(j.folder)) { Machine.send(pid, SIGKILL) }
+        // Whoever waits for the job goes by this file, so when the disk is full it gets another try.
+        save_progress(j.folder, last) catch { std.sys.IoError { .. } => return before }
+    }
+    .Some(last)
+}
+
+priv fn Daemon.look(mut d: Daemon, rules: MemoryRules) needs { Machine } {
+    d.reading = try { .Some(Machine.read(rules)?) } catch {
+        std.sys.IoError { path, kind } => {
+            // A mistake in the config may be why, so that one goes first.
+            if d.problem.is_none() { d.problem = .Some("can't read memory from $path: $kind") }
+            .None
+        }
+    }
+    let used = Machine.memory_under([p.keeper.pid for j in d.jobs if j.progress is .Some(p)])
+    for j in mut d.jobs {
+        if j.progress is .Some(p) { j.used = used.lookup(p.keeper.pid) ?? 0 }
+        j.peak = std.num.max(j.peak, j.used)
+    }
+}
+
+priv fn Active.stage(j: Active, now: u64) -> Stage {
+    if j.told is .Some(told) && now < told.at + ORDER_PATIENCE { return told.stage }
+    let .Some(p) = j.progress else { return .Waiting }
+    match p.phase {
+        .Waiting => .Waiting,
+        .Running { since } => .Running { since },
+        .Stopping | .Done { .. } => .Stopping,
+    }
+}
+
+/// Every process of a job has this in its environment.
+priv fn job_mark(folder: str) -> str { "CHONK_JOB=$folder" }
+
+priv fn Active.expected(j: Active, history: History) -> Option<u64> {
+    if j.order.wanted.memory.is_some() { return j.order.wanted.memory }
+    history.peak(j.key)
+}
+
+priv fn Daemon.jobs_for_policy(d: Daemon, now: u64) -> Vec<Job> { [j.for_policy(d.history, now) for j in d.jobs] }
+
+priv fn Active.for_policy(j: Active, history: History, now: u64) -> Job {
+    let (reaps, reaped_at) = if j.progress is .Some(p) { (p.reaps, p.reaped_at) } else { (0u64, 0u64) }
+    Job {
+        id: j.order.id, queue: j.order.wanted.queue.clone(), stage: j.stage(now), submitted: j.order.submitted,
+        protected: j.order.wanted.protected, alone: j.order.wanted.alone, expected: j.expected(history), used: j.used,
+        reaps, reaped_at,
+    }
+}
+
+priv fn Active.tell(mut j: Active, signal: std.sys.Signal, stage: Stage, now: u64) needs { Machine } {
+    let .Some(p) = j.progress else { return }
+    if !p.keeper.is_alive() { return }
+    Machine.send(p.keeper.pid, std.sys.Signal.number(signal))
+    j.told = .Some(Told { stage, at: now })
+}
+
+priv fn Active.note(j: Active, text: str) needs { std.sys.Fs } {
+    let notes = try { std.sys.Fs.open(notes_path(j.folder), .Append)? } catch { std.sys.IoError { .. } => return }
+    defer std.sys.Fs.close_quiet(move notes)
+    std.sys.Fs.write_all(notes, "chonk: job ${j.order.id} $text\n") ?? ()
+}
+
+priv fn Daemon.reload_config(mut d: Daemon) needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(d.config_path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind != .NotFound {
+                d.problem = .Some("can't read ${d.config_path}: $kind")
+                return
+            }
+            ""
+        }
+        std.Malformed { .. } => {
+            d.problem = .Some("${d.config_path} isn't plain text")
+            return
+        }
+    }
+    try {
+        if d.config.is_none() || text != d.config_text { d.config = .Some(Config.parse(text)?) }
+        d.config_text = text
+        d.problem = .None
+    } catch {
+        ConfigError { message } => {
+            let until_then = if d.config.is_some() { "The last good config stays in use" } else { "Nothing starts until it's fixed" }
+            d.problem = .Some("${d.config_path}: $message. $until_then")
+        }
+    }
+}
+
+priv fn Daemon.save_history(d: Daemon) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(d.home.file("history.json"), std.json.encode(d.history))?
+}
+
+priv fn Daemon.forget_old_jobs(d: Daemon, keep: u64, now: u64) needs { std.sys.Fs } {
+    for id in job_ids(d.home) ?? [] {
+        let folder = d.home.job(id)
+        if load_progress(folder) is .Some(Progress { phase: .Done { at, .. }, .. }) && at + keep < now {
+            std.sys.Fs.remove_tree(folder) ?? ()
+        }
+    }
+}
+
+priv fn Daemon.answer(mut d: Daemon, client: std.os.Fd) -> bool
+    needs { Machine, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError }
+{
+    let line = receive_line(client, CALLER_PATIENCE_NS)?
+    let response = d.respond(line)
+    send_line(client, std.json.encode(response), CALLER_PATIENCE_NS)?
+    !(response is .Outdated)
+}
+
+priv fn Daemon.respond(mut d: Daemon, line: str) -> Response
+    needs { Machine, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    try {
+        let theirs = version_number(std.json.decode<Caller>(line)?.version)
+        let ours = version_number(VERSION)
+        if theirs > ours { return .Outdated }
+        // Making room for an older one as well would have the two replace each other's daemon forever.
+        if theirs < ours {
+            let pid = std.sys.Process.pid()
+            return .Refused {
+                why: "this is an old chonk, and version $VERSION is already running. Update it, or stop the other one with: kill $pid"
+            }
+        }
+        d.obey(std.json.decode<Envelope>(line)?.request)?
+    } catch {
+        std.json.Bad { .. } => .Refused { why: "the daemon can't read that" },
+        std.sys.IoError { path, kind } => .Refused { why: "$path: $kind" },
+    }
+}
+
+priv fn Daemon.obey(mut d: Daemon, request: Request) -> Response
+    needs { Machine, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError }
+{
+    // A job may have finished since the last tick.
+    let _ = d.catch_up(wall_ms())
+    match request {
+        .Submit { wanted, env } => d.submit(wanted, env)?,
+        .Status { job } => .Status(d.overview(job)?),
+        .Cancel { job } => d.cancel(job),
+        .Pause { on } => {
+            let marker = d.home.file("paused")
+            if on { std.sys.Fs.write_atomic(marker, "")? } else { std.sys.Fs.remove(marker) ?? () }
+            d.paused = on
+            .Ok
+        }
+    }
+}
+
+priv fn Daemon.submit(mut d: Daemon, wanted: Wanted, env: Vec<str>) -> Response
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError }
+{
+    if d.tickets.lookup(wanted.ticket) is .Some(id) { return .Submitted { job: id } }
+    let .Some(config) = d.config else {
+        return .Refused { why: d.problem.clone() ?? "the config isn't read yet" }
+    }
+    let .Some(queue) = config.queues.find { q => q.name == wanted.queue } else {
+        let known = std.text.join([q.name.clone() for q in config.queues], ", ")
+        return .Refused { why: "there's no queue called ${wanted.queue}, only $known" }
+    }
+    if wanted.alone && queue.background {
+        return .Refused { why: "${wanted.queue} is for background jobs, and those can't run alone" }
+    }
+    let id = d.history.next_id
+    d.history.next_id += 1
+    d.save_history()?
+    let folder = d.home.job(id)
+    std.sys.Fs.make_dir_all(folder)?
+    let order = Order { id, submitted: wall_ms(), wanted: wanted.clone() }
+    save_order(folder, order)?
+    let keeper = std.sys.argv_command([d.program.clone(), "keep", folder.clone(), "${config.reap.grace}"])
+    keeper.cwd = "/"
+    let job_env = [e.clone() for e in env if !e.starts_with("CHONK_JOB=")]
+    job_env.push(job_mark(folder))
+    keeper.env = .Some(job_env)
+    let _ = spawn_apart(keeper, .File { path: log_path(folder), append: true })?
+    d.jobs.push(Active.new(order, folder, .None))
+    d.tickets.insert(wanted.ticket.clone(), id)
+    .Submitted { job: id }
+}
+
+priv fn Daemon.cancel(mut d: Daemon, id: u64) -> Response needs { Machine, std.sys.Clock } {
+    for j in mut d.jobs {
+        if j.order.id != id { continue }
+        if j.progress.is_none() { j.cancel_soon = true } else { j.tell(CANCEL, .Stopping, wall_ms()) }
+        return .Ok
+    }
+    .Refused { why: "job $id isn't waiting or running" }
+}
+
+priv fn Daemon.overview(d: Daemon, only: Option<u64>) -> Overview
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError }
+{
+    let now = wall_ms()
+    let lines: Vec<Line> = []
+    let active = [j.order.id for j in d.jobs]
+    if only.is_none() {
+        let finished = [id for id in job_ids(d.home)? if !active.contains(id)]
+        let skip = finished.len() - std.num.min(finished.len(), SHOWN_FINISHED)
+        for id in finished.slice(skip, finished.len()) {
+            let folder = d.home.job(id)
+            if load_order(folder) is .Some(order) {
+                let progress = load_progress(folder)
+                lines.push(Line { order, progress, used: 0, expected: .None, waiting_for: .None })
+            }
+        }
+    }
+    for j in d.jobs {
+        if only is .Some(id) && id != j.order.id { continue }
+        let why: Option<Hold> = .None
+        for w in d.waits {
+            if w.id == j.order.id && j.stage(now) == .Waiting { why = .Some(w.why) }
+        }
+        lines.push(Line {
+            order: j.order.clone(), progress: j.progress.clone(), used: j.used, expected: j.expected(d.history),
+            waiting_for: why,
+        })
+    }
+    let fullest = Pool { used: 0, total: 0 }
+    let reading = d.reading ?? Reading { pools: [], cpu: 0 }
+    for p in reading.pools {
+        if p.percent() >= fullest.percent() { fullest = p }
+    }
+    Overview {
+        jobs: lines, memory: fullest, cpu: reading.cpu, paused: d.paused,
+        problem: d.problem.clone(),
+    }
+}

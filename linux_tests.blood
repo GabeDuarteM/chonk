@@ -1,0 +1,324 @@
+namespace chonk
+
+priv const KIB: u64 = 1024
+
+priv const MEMINFO: str = "MemTotal:   1000 kB\nMemFree:     100 kB\nMemAvailable:  600 kB\nBuffers:   5 kB\n"
+priv const INSIDE: str = "1:net_cls:/\n0::/user/app/job\n"
+
+priv struct File { path: str, text: str }
+
+priv fn write_files(files: [File]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for file in files {
+        std.sys.Fs.make_dir_all(std.path.parent(file.path) ?? "/")?
+        std.sys.write_text(file.path, file.text)?
+    }
+}
+
+priv fn cgroup(folder: str, limit: str) -> [File; 3] {
+    [
+        File { path: "$folder/memory.max", text: "$limit\n" },
+        File { path: "$folder/memory.current", text: "102400\n" },
+        File {
+            path: "$folder/memory.stat",
+            text: "anon 40960\ninactive_anon 9999\nactive_file 20480\ninactive_file 30720\nslab_reclaimable 10240\n",
+        },
+    ]
+}
+
+priv fn cpu_line(busy: u64, idle: u64, iowait: u64) -> File {
+    // Guest time is part of user time already, so it must not count twice.
+    File { path: "/proc/stat", text: "cpu  $busy 0 0 $idle $iowait 0 0 0 $busy 0\ncpu0 1 1 1 1 1 1 1 1 1 1\n" }
+}
+
+priv fn process(pid: u32, name: str, state: str, parent: u32, started: u64) -> File {
+    let text = "$pid ($name) $state $parent 1 1 0 -1 4194304 1 0 0 0 5 5 0 0 20 -5 1 0 $started 1000 50 0\n"
+    File { path: "/proc/$pid/stat", text }
+}
+
+priv fn status(pid: u32, anon: u64, shared: u64) -> File {
+    let text = "Name:\tx\nVmRSS:\t  999999 kB\nRssAnon:\t  $anon kB\nRssFile:\t  8888 kB\nRssShmem:\t  $shared kB\n"
+    File { path: "/proc/$pid/status", text }
+}
+
+priv const JOB: str = "/sys/fs/cgroup/user/app/job"
+priv const APP: str = "/sys/fs/cgroup/user/app"
+priv const USER: str = "/sys/fs/cgroup/user"
+
+priv struct PoolCase {
+    name: str
+    own: str = INSIDE
+    limits: Vec<(str, str)>
+    cgroup: Option<str> = .None
+    limit: Option<u64> = .None
+    want: Vec<Pool>
+}
+
+priv fn limited(kib: u64) -> Pool { Pool { used: 40 * KIB, total: kib * KIB } }
+
+test "memory comes from the machine and every limited cgroup around us" {
+    let machine = Pool { used: 400 * KIB, total: 1000 * KIB }
+    let cases = [
+        PoolCase { name: "no cgroup v2", own: "4:memory:/user\n", limits: [], want: [machine] },
+        PoolCase { name: "no cgroups at all", own: "", limits: [], want: [machine] },
+        PoolCase { name: "max everywhere", limits: [(JOB, "max"), (APP, "max")], want: [machine] },
+        PoolCase {
+            name: "limits on the parents",
+            limits: [(JOB, "max"), (APP, "512000"), (USER, "716800")],
+            want: [machine, limited(500), limited(700)],
+        },
+        PoolCase { name: "a limit above what the machine has", limits: [(JOB, "99999999")], want: [machine] },
+        PoolCase {
+            name: "a container sees itself as the root",
+            own: "0::/\n",
+            limits: [("/sys/fs/cgroup", "204800")],
+            want: [machine, limited(200)],
+        },
+        PoolCase {
+            name: "a configured cgroup replaces the machine and the detected ones",
+            limits: [(JOB, "204800"), ("/outside", "307200")],
+            cgroup: .Some("/outside"),
+            want: [limited(300)],
+        },
+        PoolCase {
+            name: "a configured cgroup without a limit",
+            limits: [("/outside", "max")],
+            cgroup: .Some("/outside"),
+            want: [limited(1000)],
+        },
+        PoolCase {
+            name: "memory.limit caps the machine and the cgroups",
+            limits: [(JOB, "204800"), (APP, "102400")],
+            limit: .Some(150 * KIB),
+            want: [Pool { total: 150 * KIB, ..machine }, limited(150), limited(100)],
+        },
+        PoolCase {
+            name: "memory.limit can't raise anything",
+            limits: [(JOB, "204800")],
+            limit: .Some(9999 * KIB),
+            want: [machine, limited(200)],
+        },
+    ]
+    for case in cases {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, LinuxSys, LinuxMachine } {
+            write_files([cpu_line(1, 1, 1), File { path: "/proc/meminfo", text: MEMINFO }])?
+            if case.own != "" { write_files([File { path: "/proc/self/cgroup", text: case.own.clone() }])? }
+            for (folder, limit) in case.limits { write_files(cgroup(folder, limit))? }
+            let rules = MemoryRules { cgroup: case.cgroup.clone(), limit: case.limit, ..Config.default().memory }
+            std.test.assert_eq(case.name, Machine.read(rules)?.pools, case.want)
+        }
+    }
+}
+
+test "a configured cgroup that can't be read is an error with its path" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, LinuxSys, LinuxMachine } {
+        write_files([cpu_line(1, 1, 1), File { path: "/proc/meminfo", text: MEMINFO }])?
+        write_files([File { path: "/proc/self/cgroup", text: INSIDE }])?
+        let rules = MemoryRules { cgroup: .Some("/gone/away"), ..Config.default().memory }
+        let .Err(error) = try Machine.read(rules) else { std.test.fail_msg("it was read"); return }
+        assert error.path.starts_with("/gone/away")
+    }
+}
+
+test "CPU is the busy share of the last few seconds" {
+    let steps: Vec<(i64, u64, u64)> = [
+        (1, 1000, 0), // the first call has nothing to compare with
+        (1, 500, 50),
+        (1, 500, 50),
+        (1, 500, 50),
+        (1, 500, 50),
+        (1, 500, 50),
+        (1, 1000, 60), // a short spike barely shows
+        (1, 500, 60),
+        (1, 1000, 70),
+        (1, 1000, 80),
+        (1, 1000, 90),
+        (1, 1000, 90),
+        (1, 1000, 100),
+        (60, 0, 0), // what happened a minute ago doesn't count
+    ]
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, LinuxSys, LinuxMachine } {
+        write_files([File { path: "/proc/meminfo", text: MEMINFO }])?
+        let busy: u64 = 50_000
+        let waiting: u64 = 70_000
+        for at in 0..steps.len() {
+            let (seconds, load, want) = steps[at]
+            busy += load * seconds.to_u64()
+            waiting += (1000 - load) * seconds.to_u64()
+            write_files([cpu_line(busy, waiting / 2, waiting - waiting / 2)])?
+            std.sys.Clock.Test.advance(std.time.seconds(seconds))
+            std.test.assert_eq("call $at", Machine.read(Config.default().memory)?.cpu, want)
+        }
+    }
+}
+
+test "birth tells processes apart by their start time" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, LinuxSys, LinuxMachine } {
+        write_files([
+            process(20, "sh", "S", 10, 4242),
+            process(21, "a) b (c", "R", 10, 77),
+            process(22, ") Z 1 (", "S", 10, 78),
+            process(23, "sh", "Z", 10, 4243),
+            File { path: "/proc/26/stat", text: "26 (sh) S 10" },
+        ])?
+        let odd = std.bytes.of_str("24 (")
+        odd.push(255)
+        odd.append_copy(std.bytes.of_str(") S 10 1 1 0 -1 4194304 1 0 0 0 5 5 0 0 20 -5 1 0 79 1000 50 0\n"))
+        std.sys.Fs.make_dir_all("/proc/24")?
+        std.sys.Fs.write("/proc/24/stat", odd)?
+        let cases: Vec<(str, u32, Option<u64>)> = [
+            ("plain", 20, .Some(4242)),
+            ("brackets and spaces in the name", 21, .Some(77)),
+            ("a name that looks like the fields after it", 22, .Some(78)),
+            ("zombie", 23, .None),
+            ("a name that isn't text", 24, .Some(79)),
+            ("gone", 25, .None),
+            ("cut off", 26, .None),
+        ]
+        for (name, pid, want) in cases { std.test.assert_eq(name, Machine.birth(pid), want) }
+    }
+}
+
+test "descendants come after their parents, with the memory only they can give back" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, LinuxSys, LinuxMachine } {
+        write_files([
+            process(1, "init", "S", 0, 1),
+            process(50, "keeper", "S", 1, 5),
+            process(9, "job", "S", 50, 6),
+            process(7, "a) 1 (c", "S", 9, 7),
+            process(60, "other keeper", "S", 1, 5),
+            process(61, "other job", "S", 60, 6),
+            process(62, "kernel thread", "S", 60, 6),
+            status(50, 1000, 0),
+            status(9, 10, 1),
+            status(7, 20, 2),
+            status(61, 300, 0),
+            File { path: "/proc/62/status", text: "Name:\tx\n" },
+            // Its folder was still listed, but it ended before we could read it.
+            File { path: "/proc/99/cmdline", text: "" },
+        ])?
+        assert Machine.descendants(50) == [9, 7]
+        assert Machine.descendants(7) == []
+        let used = Machine.memory_under([60, 50, 1234])
+        assert [used.lookup(pid) for pid in [60u32, 50, 1234]] == [.Some(300 * KIB), .Some(33 * KIB), .Some(0)]
+    }
+}
+
+test "a pid that got reused while reading can't make the search go in circles" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, LinuxSys, LinuxMachine } {
+        write_files([process(50, "keeper", "S", 60, 5), process(60, "job", "S", 50, 6)])?
+        assert Machine.descendants(50) == [60]
+    }
+}
+
+priv service Sent { fn all() -> Vec<(u64, i32)> }
+
+priv layer FakeProcess(output: Option<str>, old: bool): std.sys.Process, Sent {
+    let sent: std.sync.Shared<std.sync.Mutex<Vec<(u64, i32)>>> = std.sync.Shared.new_mutex<Vec<(u64, i32)>>([])
+
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let .Some(stdout) = output else { fail std.sys.io(.NotFound, "systemd-run") }
+        if old && cmd.args.contains("--expand-environment=no") {
+            return std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "unrecognized option" }
+        }
+        let seen = if cmd.stdout is .Capture { stdout.clone() } else { "" }
+        std.sys.Output { status: .Code { code: 0 }, stdout: seen, stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(.NotFound, "") }
+    fn pid() -> u32 { 1 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        std.sync.Shared.with_mutex(sent, |mut list: Vec<(u64, i32)>| { list.push((pid, sig)) })
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+    fn all() -> Vec<(u64, i32)> {
+        std.sync.Shared.with_mutex(sent, |mut list: Vec<(u64, i32)>| -> Vec<(u64, i32)> { list.clone() })
+    }
+}
+
+test "send never reaches pid 0 or 1, and a process that's gone is fine" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeProcess(.None, false), LinuxSys, LinuxMachine } {
+        for pid in [0u32, 1, 4321] { Machine.send(pid, 15) }
+        assert Sent.all() == [(4321, 15)]
+    }
+}
+
+test "a program gets its own scope only when systemd really runs what we ask for" {
+    let plain = "systemd-run --user --scope --quiet --collect --"
+    let exact = "systemd-run --user --scope --quiet --collect --property=OOMPolicy=continue --expand-environment=no --"
+    let cases: Vec<(str, Option<str>, bool, str)> = [
+        ("missing", .None, false, ""),
+        ("does nothing and says it went well", .Some(""), false, ""),
+        ("prints something else", .Some("Running as unit: run-1.scope\n"), false, ""),
+        ("works", .Some("ready\n"), false, exact),
+        ("works, but is older", .Some("ready\n"), true, plain),
+    ]
+    for (name, output, old, want) in cases {
+        provide { FakeProcess(output, old) } { std.test.assert_eq_str(name, std.text.join(own_scope(), " "), want) }
+    }
+}
+
+test "a process that starts its own session and loses its parent is still ours" {
+    provide { std.sys.Host, std.sys.ProcSys, LinuxSys, LinuxMachine } {
+        Machine.adopt_orphans()?
+        let script = "exec 3<&0; setsid sh -c 'echo $$$$; exec cat <&3 >/dev/null' &"
+        let shell = std.sys.spawn_io(std.sys.argv_command(["sh", "-c", script]), std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move shell)
+        let said = std.bytes.Bytes.new()
+        while std.bytes.find_byte_opt(said, '\n').is_none() {
+            assert std.sys.IoChild.read_stdout_some(mut shell, mut said)? > 0
+        }
+        let orphan = std.num.parse_u32(said.to_str()?.trim())?
+        let _ = std.sys.wait_no_reap(std.sys.P_PID, std.sys.IoChild.pid(shell).to_i32(), false)?
+
+        let us = std.sys.Process.pid()
+        assert Machine.descendants(us).contains(orphan)
+        assert (Machine.memory_under([us]).lookup(us) ?? 0) > 0
+        assert Machine.birth(orphan).is_some()
+
+        Machine.send(orphan, 9)
+        let _ = std.sys.wait_no_reap(std.sys.P_PID, orphan.to_i32(), false)?
+        assert Machine.birth(orphan) == .None
+        assert collected(orphan) == .Some(.Signal { number: 9 })
+        assert Machine.birth(orphan) == .None
+    }
+}
+
+priv fn collected(pid: u32) -> Option<std.sys.Exit> needs { Machine } {
+    loop {
+        let .Some(child) = Machine.collect_child() else { break .None }
+        if child.pid == pid { break .Some(child.exit) }
+        continue
+    }
+}
+
+test "launch gives a program its own session and only its log to write to" {
+    provide { std.sys.Host, std.sys.ProcSys, LinuxSys, LinuxMachine } {
+        let folder = std.r#test.TempDir.with_prefix("chonk-launch")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let log = std.r#test.TempDir.join(folder, "log")?
+        std.sys.write_text(log, "earlier\n")?
+        // Stands in for a lock the caller holds, which any other program we start would get too.
+        let lock = std.os.into_raw(std.sys.Fs.open(std.r#test.TempDir.join(folder, "lock")?, .Truncate)?)
+        defer std.sys.Fs.close_quiet(std.os.from_raw(lock))
+        let _ = LinuxSys.fcntl(lock, F_SETFD, 0)
+
+        let script = """
+            [ "$(cut -d' ' -f6 /proc/$$$$/stat)" = $$$$ ] && echo own session
+            [ -e /proc/$$$$/fd/$$1 ] && echo has the lock
+            pwd
+            cat
+            echo oops >&2
+            echo "$$2"
+            exit 7
+            """
+        Machine.launch(["sh", "-c", script, "sh", "$lock", "a  b"], log)?
+        let .Some(done) = std.sys.wait_no_reap(std.sys.P_ALL, 0, false)? else {
+            std.test.fail_msg("nothing ran")
+            return
+        }
+        assert collected(done.pid.to_u32()) == .Some(.Code { code: 7 })
+        assert std.sys.Fs.read_text(log)? == "earlier\nown session\n/\noops\na  b\n"
+        assert LinuxSys.fcntl(lock, F_GETFD, 0) == 0
+    }
+}

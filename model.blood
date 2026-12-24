@@ -1,0 +1,120 @@
+/// Times are milliseconds since 1970, spans are milliseconds, sizes are bytes and shares are whole percentages.
+namespace chonk
+
+const SECOND: u64 = 1000
+const MINUTE: u64 = 60 * SECOND
+const HOUR: u64 = 60 * MINUTE
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Pool { pub used: u64, pub total: u64 }
+
+pub fn Pool.percent(p: Pool) -> u64 { if p.total == 0 { 0 } else { p.used * 100 / p.total } }
+
+@derive(Eq, Show)
+pub struct Reading { pub pools: Vec<Pool>, pub cpu: u64 }
+
+pub struct MemoryRules {
+    pub cgroup: Option<str>
+    pub limit: Option<u64>
+    pub start_below: u64
+    pub reap_above: u64
+    pub reap_after: u64
+    pub critical_above: u64
+    pub critical_after: u64
+    pub settle: u64
+}
+
+@derive(Copy)
+pub struct CpuRules { pub hold_above: u64 }
+
+@derive(Copy)
+pub struct ReapRules {
+    pub grace: u64
+    pub backoff: u64
+    pub backoff_max: u64
+    pub protect_after: u64
+}
+
+@derive(Copy)
+pub struct StartRules {
+    pub warmup: u64
+    pub overtake_for: u64
+}
+
+pub struct Queue {
+    pub name: str
+    pub priority: i64
+    pub max_jobs: Option<u64>
+    pub max_memory: Option<u64>
+    pub protected: bool
+    /// Its jobs run until someone stops them, like a dev server, so nobody waits for them to end.
+    pub background: bool
+    /// Jobs expected to stay under this start right away. A job nobody has seen before counts as small.
+    pub skip_line_under: Option<u64>
+}
+
+pub struct Config {
+    pub memory: MemoryRules
+    pub cpu: CpuRules
+    pub reap: ReapRules
+    pub start: StartRules
+    pub keep: u64
+    pub queues: Vec<Queue>
+}
+
+@derive(Copy, Eq, Show)
+pub enum Stage { Waiting, Running { since: u64 }, Stopping }
+
+pub struct Job {
+    pub id: u64
+    pub queue: str
+    pub stage: Stage
+    pub submitted: u64
+    pub protected: bool
+    pub alone: bool
+    pub expected: Option<u64>
+    pub used: u64
+    pub reaps: u64
+    pub reaped_at: u64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Hold {
+    Paused
+    /// Without rules or a reading there is nothing to decide on.
+    ConfigBroken
+    MemoryUnknown
+    MemoryHigh
+    Settling
+    CpuBusy
+    WarmingUp
+    TooBig
+    BackingOff { until: u64 }
+    QueueFull
+    BehindEarlier
+    WaitingToBeAlone
+    OtherRunsAlone
+}
+
+pub service Machine {
+    fn read(rules: MemoryRules) -> Reading fails { std.sys.IoError }
+    /// A number that tells a process apart from a later one with the same pid, or `.None` when it's gone.
+    fn birth(pid: u32) -> Option<u64>
+    /// Every process under `pid`, without `pid` itself. Children come after their parents.
+    fn descendants(pid: u32) -> Vec<u32>
+    /// The memory the processes under each of `pids` use.
+    fn memory_under(pids: Vec<u32>) -> Map<u32, u64>
+    /// Makes orphans among this process's descendants its own children, so none of them can slip away.
+    fn adopt_orphans() fails { std.sys.IoError }
+    /// Every process that has `entry` in its environment, except this one.
+    fn with_env(entry: str) -> Vec<u32>
+    fn send(pid: u32, signal: i32)
+    fn collect_child() -> Option<Collected>
+    /// Starts `argv` so that it outlives whatever started this process, with no terminal and its output in `log`.
+    fn launch(argv: Vec<str>, log: str) fails { std.sys.IoError }
+    /// Lets nobody but the user into `folder`.
+    fn make_private(folder: str) fails { std.sys.IoError }
+}
+
+@derive(Copy)
+pub struct Collected { pub pid: u32, pub exit: std.sys.Exit }

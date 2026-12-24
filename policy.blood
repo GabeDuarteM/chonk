@@ -1,0 +1,271 @@
+namespace chonk
+
+/// How long our own jobs must be gone before one that runs alone starts.
+const QUIET: u64 = 5 * SECOND
+
+pub struct Trend {
+    priv over_since: Option<u64>
+    priv critical_since: Option<u64>
+    priv calm_since: Option<u64>
+    /// Since when none of our jobs run, which is how long the CPU reading has been about the rest of the machine.
+    priv quiet_since: Option<u64>
+    priv settling: bool
+}
+
+pub fn Trend.new() -> Trend {
+    Trend { over_since: .None, critical_since: .None, calm_since: .None, quiet_since: .None, settling: false }
+}
+
+/// A job is being reaped, so memory gets a new chance to go down, and then has to stay down for a while.
+pub fn Trend.reaped(mut t: Trend) {
+    t = Trend { settling: true, quiet_since: t.quiet_since, ..Trend.new() }
+}
+
+/// A job from `queue` starts, and it may be gone again before the next reading.
+pub fn Trend.started(mut t: Trend, config: Config, queue: str) {
+    if !find_queue(config, queue).background { t.quiet_since = .None }
+}
+
+/// Takes in a new reading, and how the jobs are doing.
+pub fn Trend.observe(mut t: Trend, config: Config, jobs: Vec<Job>, reading: Reading, now: u64) {
+    let memory = config.memory
+    let stopping = jobs.any { job => job.stage == .Stopping }
+    let busy = jobs.any { job => job.stage != .Waiting && !find_queue(config, job.queue).background }
+    t.quiet_since = since(t.quiet_since, !busy, now)
+    t.over_since = since(t.over_since, !stopping && is_over(reading, memory.reap_above), now)
+    t.critical_since = since(t.critical_since, !stopping && is_over(reading, memory.critical_above), now)
+    t.calm_since = since(t.calm_since, t.settling && !stopping && is_below(reading, memory.start_below), now)
+    if has_lasted(t.calm_since, memory.settle, now) {
+        t.settling = false
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Wait { pub id: u64, pub why: Hold }
+
+@derive(Eq, Show)
+pub struct Plan { pub start: Vec<u64>, pub reap: Option<u64>, pub waiting: Vec<Wait> }
+
+pub fn plan(config: Config, jobs: Vec<Job>, reading: Reading, trend: Trend, paused: bool, now: u64) -> Plan {
+    let line = [Entry { job: job.clone(), queue: find_queue(config, job.queue) } for job in jobs]
+    line.sort_by { a, b =>
+        // Queues that go first could otherwise keep a job from ever running alone.
+        b.is_overdue_alone(config.start, now).cmp(a.is_overdue_alone(config.start, now))
+            .then(b.queue.priority.cmp(a.queue.priority))
+            .then(a.job.submitted.cmp(b.job.submitted))
+            .then(a.job.id.cmp(b.job.id))
+    }
+
+    let reap_now = has_lasted(trend.over_since, config.memory.reap_after, now)
+        || has_lasted(trend.critical_since, config.memory.critical_after, now)
+    let reap: Option<u64> = if reap_now { pick_reap(config.reap, line) } else { .None }
+
+    let start: Vec<u64> = []
+    let waiting: Vec<Wait> = []
+    let ahead: Option<Hold> = .None
+    // Queues where a job waited too long because others overtook it, so the ones behind it have to leave it some room.
+    let saving: Vec<str> = []
+    for i in 0..line.len() {
+        if line[i].job.stage != .Waiting {
+            continue
+        }
+        let id = line[i].job.id
+        let held: Option<Hold> = if paused {
+            .Some(.Paused)
+        } else if saving.contains(line[i].job.queue) {
+            .Some(.BehindEarlier)
+        } else {
+            find_hold(config, line, i, reading, trend, ahead, now)
+        }
+        let .Some(why) = held else {
+            start.push(id)
+            line[i].job.stage = .Running { since: now }
+            continue
+        }
+        waiting.push(Wait { id, why })
+        if why == .WaitingToBeAlone {
+            ahead = .Some(.OtherRunsAlone)
+        } else if why == .QueueFull && line[i].is_overdue(config.start, now) && was_overtaken(line, line[i]) {
+            saving.push(line[i].job.queue.clone())
+        } else if why == .TooBig && line[i].is_overdue(config.start, now) {
+            ahead = .Some(.BehindEarlier)
+        }
+    }
+    Plan { start, reap, waiting }
+}
+
+priv struct Entry { job: Job, queue: Queue }
+
+priv fn Entry.is_running(e: Entry) -> bool { e.job.stage is .Running { .. } }
+
+priv fn Entry.is_busy(e: Entry) -> bool { e.job.stage != .Waiting && !e.queue.background }
+
+priv fn Entry.is_overdue(e: Entry, rules: StartRules, now: u64) -> bool {
+    let waiting_since = std.num.max(e.job.submitted, e.job.reaped_at)
+    has_lasted(.Some(waiting_since), rules.overtake_for, now)
+}
+
+priv fn Entry.is_overdue_alone(e: Entry, rules: StartRules, now: u64) -> bool { e.job.alone && e.is_overdue(rules, now) }
+
+priv fn Entry.skips_line(e: Entry) -> bool {
+    let .Some(under) = e.queue.skip_line_under else { return false }
+    (e.job.expected ?? 0) < under
+}
+
+priv fn Entry.is_protected(e: Entry, rules: ReapRules) -> bool {
+    e.job.protected || e.queue.protected || e.job.reaps >= rules.protect_after
+}
+
+priv fn find_hold(
+    config: Config,
+    line: Vec<Entry>,
+    i: u64,
+    reading: Reading,
+    trend: Trend,
+    ahead: Option<Hold>,
+    now: u64,
+) -> Option<Hold> {
+    let entry = line[i]
+    if entry.job.reaps > 0 {
+        let until = entry.job.reaped_at.saturating_add(backoff(config.reap, entry.job.reaps))
+        if now < until {
+            return .Some(.BackingOff { until })
+        }
+    }
+    if is_queue_full(line, entry) {
+        return .Some(.QueueFull)
+    }
+    let runs_alone = !entry.queue.background && line.any { e => e.job.stage != .Waiting && e.job.alone }
+    if runs_alone || ahead == .Some(.OtherRunsAlone) {
+        return .Some(.OtherRunsAlone)
+    }
+
+    let skips = entry.skips_line()
+    // With none of our jobs running, waiting for memory to go down could take forever. Background jobs look at each
+    // other too, or any number of them could start this way. A job that waited too long doesn't look at the ones that
+    // skip the line, because there may always be some.
+    let overdue = !entry.job.alone && entry.is_overdue(config.start, now)
+    let idle = !line.any { e =>
+        if entry.queue.background { e.job.stage != .Waiting } else { e.is_busy() && !(overdue && e.skips_line()) }
+    }
+    // Once it's idle, a job that runs alone starts no matter how those two are, so they shouldn't keep it from getting
+    // there.
+    let eager = skips || idle || entry.is_overdue_alone(config.start, now)
+    if !is_below(reading, if eager { config.memory.reap_above } else { config.memory.start_below }) {
+        return .Some(.MemoryHigh)
+    }
+    if !eager && trend.settling {
+        return .Some(.Settling)
+    }
+    if !skips && ahead.is_some() {
+        return ahead
+    }
+    if entry.job.alone && !(idle && has_lasted(trend.quiet_since, QUIET, now)) {
+        return .Some(.WaitingToBeAlone)
+    }
+    if skips || entry.job.alone {
+        return .None
+    }
+    if line.any({ e => !e.skips_line() && is_warming_up(e.job, config.start.warmup, now) }) {
+        return .Some(.WarmingUp)
+    }
+    // Without this, a job that's too big or a machine that's always busy could keep the line waiting forever.
+    if idle {
+        return .None
+    }
+    if reading.cpu >= config.cpu.hold_above {
+        return .Some(.CpuBusy)
+    }
+    if !fits(line, entry.job, reading, config.memory.reap_above) {
+        return .Some(.TooBig)
+    }
+    .None
+}
+
+priv fn is_queue_full(line: Vec<Entry>, entry: Entry) -> bool {
+    let active = 0u64
+    let memory = entry.job.expected ?? 0
+    for other in line {
+        if other.job.stage == .Waiting || other.job.queue != entry.job.queue {
+            continue
+        }
+        active += 1
+        memory = memory.saturating_add(std.num.max(other.job.used, other.job.expected ?? 0))
+    }
+    if entry.queue.max_jobs is .Some(max) && active >= max {
+        return true
+    }
+    // An empty queue takes a job of any size, or one bigger than the limit could never run.
+    entry.queue.max_memory is .Some(max) && active > 0 && memory > max
+}
+
+/// Whether there would be room in the queue without the jobs that came later. Background jobs may never end, so waiting
+/// for those is no use.
+priv fn was_overtaken(line: Vec<Entry>, entry: Entry) -> bool {
+    !entry.queue.background && !is_queue_full(line.filter { e => e.job.id < entry.job.id }, entry)
+}
+
+priv fn is_warming_up(job: Job, warmup: u64, now: u64) -> bool {
+    job.stage is .Running { since } && job.expected.is_none() && now.saturating_sub(since) < warmup
+}
+
+priv fn fits(line: Vec<Entry>, job: Job, reading: Reading, percent: u64) -> bool {
+    let growth = job.expected ?? 0
+    for e in line {
+        if e.is_running() {
+            growth = growth.saturating_add((e.job.expected ?? 0).saturating_sub(e.job.used))
+        }
+    }
+    reading.pools.all { pool => pool.used.saturating_add(growth) <= share(pool, percent) }
+}
+
+/// The newest job that may be reaped. The oldest one never is, so there's always a job that gets to finish.
+priv fn pick_reap(rules: ReapRules, line: Vec<Entry>) -> Option<u64> {
+    let running = line.filter { e => e.is_running() }
+    running.sort_by { a, b => started_at(a.job).cmp(started_at(b.job)).then(a.job.id.cmp(b.job.id)) }
+    let oldest = running.find_index { e => !e.queue.background }
+    let pick: Option<u64> = .None
+    for i in 0..running.len() {
+        // One that uses nothing frees nothing. It may be stopped already, with a disk too full to say so.
+        if oldest != .Some(i) && !running[i].is_protected(rules) && running[i].job.used > 0 {
+            pick = .Some(running[i].job.id)
+        }
+    }
+    pick
+}
+
+priv fn started_at(job: Job) -> u64 {
+    if job.stage is .Running { since } { since } else { 0 }
+}
+
+priv fn backoff(rules: ReapRules, reaps: u64) -> u64 {
+    loop (wait: u64 = rules.backoff, left: u64 = reaps) {
+        if left <= 1 || wait >= rules.backoff_max {
+            break std.num.min(wait, rules.backoff_max)
+        }
+        continue(wait.saturating_mul(2), left - 1)
+    }
+}
+
+/// The rules of a queue. One that's no longer in the config has no limits.
+priv fn find_queue(config: Config, name: str) -> Queue {
+    config.queues.find { q => q.name == name } ?? new_queue(name)
+}
+
+priv fn share(pool: Pool, percent: u64) -> u64 { pool.total.saturating_mul(percent) / 100 }
+
+priv fn is_over(reading: Reading, percent: u64) -> bool {
+    reading.pools.any { pool => pool.used > share(pool, percent) }
+}
+
+priv fn is_below(reading: Reading, percent: u64) -> bool {
+    reading.pools.all { pool => pool.used < share(pool, percent) }
+}
+
+priv fn since(before: Option<u64>, going_on: bool, now: u64) -> Option<u64> {
+    if going_on { .Some(before ?? now) } else { .None }
+}
+
+priv fn has_lasted(since: Option<u64>, span: u64, now: u64) -> bool {
+    since is .Some(began) && now.saturating_sub(began) >= span
+}

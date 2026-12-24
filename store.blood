@@ -1,0 +1,120 @@
+namespace chonk
+
+pub struct Home { pub root: str }
+
+pub fn Home.find() -> Home needs { std.sys.Env } {
+    Home { root: std.path.join(xdg("XDG_STATE_HOME", ".local/state"), "chonk") }
+}
+
+pub fn config_path() -> str needs { std.sys.Env } {
+    std.path.join(xdg("XDG_CONFIG_HOME", ".config"), "chonk/config.toml")
+}
+
+priv fn xdg(name: str, fallback: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty(name) ?? std.path.join(std.sys.Env.var_non_empty("HOME") ?? "/", fallback)
+}
+
+pub fn Home.file(h: Home, name: str) -> str { std.path.join(h.root, name) }
+pub fn Home.job(h: Home, id: u64) -> str { std.path.join(h.root, "jobs/$id") }
+
+/// What someone asked for.
+@derive(std.Json, Eq)
+pub struct Wanted {
+    /// The caller's own name for this request. When a reply gets lost it asks again, and that must not start a second job.
+    pub ticket: str
+    pub queue: str
+    pub command: Vec<str>
+    pub dir: str
+    pub protected: bool
+    pub alone: bool
+    pub memory: Option<u64>
+}
+
+/// A job that was taken in. Written once, when it's submitted.
+@derive(std.Json, Eq)
+pub struct Order { pub id: u64, pub submitted: u64, pub wanted: Wanted }
+
+@derive(std.Json, Eq)
+pub enum End {
+    Exited { code: u8 }
+    Killed { signal: u8 }
+    Cancelled
+    Interrupted
+    NotStarted { why: str }
+}
+
+@derive(std.Json, Eq)
+pub enum Phase {
+    Waiting
+    Running { since: u64 }
+    Stopping
+    Done { started: Option<u64>, at: u64, end: End }
+}
+
+/// The birth tells it apart from a later process with the same pid.
+@derive(Copy, std.Json, Eq)
+pub struct Process { pub pid: u32, pub birth: u64 }
+
+pub fn Process.of(pid: u32) -> Process needs { Machine } { Process { pid, birth: Machine.birth(pid) ?? 0 } }
+
+pub fn Process.is_alive(p: Process) -> bool needs { Machine } { Machine.birth(p.pid) == .Some(p.birth) }
+
+@derive(std.Json, Eq)
+pub struct Progress {
+    pub keeper: Process
+    /// The process of the command itself, while it runs.
+    pub main: Option<Process>
+    pub phase: Phase
+    pub reaps: u64
+    pub reaped_at: u64
+}
+
+pub fn save_order(folder: str, order: Order) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(std.path.join(folder, "order.json"), std.json.encode(order))?
+}
+
+pub fn save_progress(folder: str, progress: Progress) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(std.path.join(folder, "progress.json"), std.json.encode(progress))?
+}
+
+pub fn load<T: std.Json>(path: str) -> Option<T> needs { std.sys.Fs } {
+    try { .Some(std.json.decode<T>(std.sys.Fs.read_text(path)?)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+}
+
+pub fn load_order(folder: str) -> Option<Order> needs { std.sys.Fs } {
+    load<Order>(std.path.join(folder, "order.json"))
+}
+
+pub fn load_progress(folder: str) -> Option<Progress> needs { std.sys.Fs } {
+    load<Progress>(std.path.join(folder, "progress.json"))
+}
+
+pub fn log_path(folder: str) -> str { std.path.join(folder, "log") }
+/// What the daemon has to say about a job, apart from the job's own output.
+pub fn notes_path(folder: str) -> str { std.path.join(folder, "notes") }
+
+pub fn End.of(exit: std.sys.Exit) -> End {
+    match exit {
+        .Code { code } => .Exited { code },
+        .Signal { number } => .Killed { signal: number },
+        .Unknown => .Interrupted,
+    }
+}
+
+/// A job that never got to run or was cut off gets one of the codes other tools use for the same thing: 127 for a
+/// command that can't start, 75 for "try again later", 130 for a cancel.
+pub fn End.exit_code(e: End) -> u8 {
+    match e {
+        .Exited { code } => code,
+        .Killed { signal } => std.num.min(signal, 127) + 128,
+        .Cancelled => 130,
+        .Interrupted => 75,
+        .NotStarted { .. } => 127,
+    }
+}
+
+pub fn wall_ms() -> u64 needs { std.sys.Clock } { std.num.max(std.time.wall_ns(), 0).to_u64() / 1000000 }

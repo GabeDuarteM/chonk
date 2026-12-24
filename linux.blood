@@ -1,0 +1,328 @@
+namespace chonk
+
+priv const CGROUPS: str = "/sys/fs/cgroup"
+/// CPU use is the average over about this long, so a short spike doesn't hold jobs.
+priv const CPU_WINDOW_NS: u64 = 5_000_000_000
+priv const SYSTEMD_TIMEOUT_NS: u64 = 5_000_000_000
+priv const PR_SET_CHILD_SUBREAPER: i32 = 36
+priv const F_GETFD: i32 = 1
+priv const F_SETFD: i32 = 2
+priv const FD_CLOEXEC: i32 = 1
+
+pub extern service LinuxSys {
+    fn prctl(option: i32, ...arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32 fails { std.os.Errno } = "prctl"
+    fn waitpid(pid: i32, mut status: std.sys.SpawnStatus, options: i32) -> i32 = "waitpid"
+    fn fcntl(fd: i32, command: i32, ...arg: i32) -> i32 = "fcntl"
+    fn fchmod(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod"
+}
+
+@derive(Copy)
+priv struct CpuSample { at: u64, busy: u64, total: u64 }
+
+@derive(Copy)
+priv struct ProcessStat { state: u8, parent: u32, started: u64 }
+
+pub layer LinuxMachine: Machine needs { std.sys.Fs, std.sys.Clock, std.sys.Process, LinuxSys } {
+    let samples: std.sync.Shared<std.sync.Mutex<Vec<CpuSample>>> = std.sync.Shared.new_mutex<Vec<CpuSample>>([])
+
+    fn read(rules: MemoryRules) -> Reading fails { std.sys.IoError } {
+        let sample = read_cpu()?
+        let cpu = std.sync.Shared.with_mutex<Vec<CpuSample>, u64>(samples, |mut kept: Vec<CpuSample>| -> u64 {
+            busy_share(mut kept, sample)
+        })
+        Reading { pools: read_pools(rules)?, cpu }
+    }
+
+    fn birth(pid: u32) -> Option<u64> {
+        let buffer = std.bytes.Bytes.new()
+        let .Some(stat) = read_stat(pid, mut buffer) else { return .None }
+        if stat.state == 'Z' || stat.state == 'X' { .None } else { .Some(stat.started) }
+    }
+
+    fn descendants(pid: u32) -> Vec<u32> { processes_under(children_by_parent(), pid) }
+
+    fn memory_under(pids: Vec<u32>) -> Map<u32, u64> {
+        let children = children_by_parent()
+        let buffer = std.bytes.Bytes.new()
+        let totals: Map<u32, u64> = Map.new()
+        for pid in pids {
+            let total: u64 = 0
+            for process in processes_under(children, pid) { total += own_memory(process, mut buffer) }
+            totals.insert(pid, total)
+        }
+        totals
+    }
+
+    fn adopt_orphans() fails { std.sys.IoError } {
+        try {
+            let _ = LinuxSys.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)?
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, "prctl"),
+        }
+    }
+
+    fn with_env(entry: str) -> Vec<u32> {
+        let us = std.sys.Process.pid()
+        let buffer = std.bytes.Bytes.new()
+        let found: Vec<u32> = []
+        for pid in all_pids() {
+            read_file("/proc/$pid/environ", mut buffer) catch { std.sys.IoError { .. } => continue }
+            if pid != us && std.text.from_utf8_lossy(buffer).split("\0").contains(entry) { found.push(pid) }
+        }
+        found
+    }
+
+    fn make_private(folder: str) fails { std.sys.IoError } {
+        let opened = std.os.into_raw(std.sys.Fs.open(folder, .Read)?)
+        defer std.sys.Fs.close_quiet(std.os.from_raw(opened))
+        try { let _ = LinuxSys.fchmod(opened, 448)? } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, folder),
+        }
+    }
+
+    fn send(pid: u32, signal: i32) {
+        // To kill(2), 0 means every process in our own group.
+        if pid <= 1 { return }
+        std.sys.Process.kill(pid.to_u64(), signal) catch { std.os.Errno { .. } => return }
+    }
+
+    fn collect_child() -> Option<Collected> {
+        let status = std.sys.SpawnStatus { value: 0 }
+        let pid = LinuxSys.waitpid(-1, mut status, std.sys.WNOHANG)
+        if pid <= 0 { return .None }
+        .Some(Collected { pid: pid.to_u32(), exit: std.sys.wait_exit(status.value) })
+    }
+
+    fn launch(argv: Vec<str>, log: str) fails { std.sys.IoError } {
+        let line = own_scope()
+        line.append_cloned(argv)
+        let command = std.sys.argv_command(line)
+        std.sys.in_dir(mut command, "/")
+        // The program would keep a caller's lock or pipe open for as long as it runs.
+        let kept = files_passed_on()?
+        set_file_flags(kept, FD_CLOEXEC)
+        defer set_file_flags(kept, 0)
+        let _ = spawn_apart(command, .File { path: log.clone(), append: true })?
+    }
+}
+
+priv fn unreadable(path: str) -> std.sys.IoError { std.sys.io(.Invalid, path) }
+
+priv fn read_file(path: str, mut buffer: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    buffer.clear()
+    std.sys.Fs.read_into(path, mut buffer)?
+}
+
+priv fn next_number(text: [u8], mut at: u64) -> Option<u64> {
+    while at < text.len() && (text[at] == ' ' || text[at] == '\t') { at += 1 }
+    .Some(std.bytes.parse_u64(text, 10, mut at) catch { std.Malformed { .. } | std.Overflow { .. } => return .None })
+}
+
+priv fn number_after(text: [u8], name: str) -> Option<u64> {
+    let at: u64 = 0
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        if std.bytes.starts_with(text[start..end], name) {
+            let digits = start + name.len()
+            return next_number(text[..end], mut digits)
+        }
+    }
+    .None
+}
+
+priv fn read_cpu() -> CpuSample needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let buffer = std.bytes.Bytes.new()
+    read_file("/proc/stat", mut buffer)?
+    // The first line is "cpu", then user nice system idle iowait irq softirq steal. The two after that are already
+    // counted in user and nice.
+    let at: u64 = 3
+    let ticks: Vec<u64> = []
+    while ticks.len() < 8 {
+        let .Some(count) = next_number(buffer, mut at) else { fail unreadable("/proc/stat") }
+        ticks.push(count)
+    }
+    let total: u64 = 0
+    for count in ticks { total += count }
+    CpuSample { at: std.sys.Clock.now(), busy: total - ticks[3] - ticks[4], total }
+}
+
+priv fn busy_share(mut kept: Vec<CpuSample>, sample: CpuSample) -> u64 {
+    kept.push(sample)
+    let stale: u64 = 0
+    while stale + 2 < kept.len() && sample.at.saturating_sub(kept[stale + 1].at) >= CPU_WINDOW_NS { stale += 1 }
+    kept = kept.slice(stale, kept.len())
+    let total = sample.total.saturating_sub(kept[0].total)
+    if total == 0 { return 0 }
+    std.num.min(sample.busy.saturating_sub(kept[0].busy) * 100 / total, 100)
+}
+
+priv fn read_pools(rules: MemoryRules) -> Vec<Pool> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let machine = read_machine()?
+    let pools: Vec<Pool> = []
+    if rules.cgroup is .Some(chosen) {
+        // Someone who picks a folder wants that one to decide, however full the machine around it is.
+        pools.push(read_cgroup(chosen, machine.total)?)
+    } else {
+        pools.push(machine)
+        for folder in limited_cgroups(machine.total) { pools.push(read_cgroup(folder, machine.total)?) }
+    }
+    if rules.limit is .Some(limit) {
+        for pool in mut pools { pool.total = std.num.min(pool.total, limit) }
+    }
+    pools
+}
+
+priv fn read_machine() -> Pool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let buffer = std.bytes.Bytes.new()
+    read_file("/proc/meminfo", mut buffer)?
+    let .Some(total) = number_after(buffer, "MemTotal:") else { fail unreadable("/proc/meminfo") }
+    let .Some(available) = number_after(buffer, "MemAvailable:") else { fail unreadable("/proc/meminfo") }
+    Pool { used: total.saturating_sub(available) * 1024, total: total * 1024 }
+}
+
+/// The folders with a limit under `total` among this process's cgroup and the ones around it. An outer one can run out
+/// first even with a higher limit, because it holds more.
+priv fn limited_cgroups(total: u64) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    let buffer = std.bytes.Bytes.new()
+    read_file("/proc/self/cgroup", mut buffer) catch { std.sys.IoError { .. } => return found }
+    let own: Option<str> = .None
+    for line in std.text.from_utf8_lossy(buffer).lines() {
+        // Lines of cgroup v1 have a number and a name where v2 has "0::".
+        if line.starts_with("0::/") { own = .Some(line[4..].clone()) }
+    }
+    let .Some(inside) = own else { return found }
+    let folder = std.path.join(CGROUPS, inside)
+    loop {
+        // The root of the tree has no limit file, and neither does a folder outside of the container we're in.
+        let limit = read_limit(folder) catch { std.sys.IoError { .. } => .None }
+        if limit is .Some(bytes) && bytes < total { found.push(folder.clone()) }
+        if folder.len() <= CGROUPS.len() { break found }
+        folder = std.path.parent(folder) ?? CGROUPS.clone()
+        continue
+    }
+}
+
+/// The limit of a cgroup, or `.None` when it says "max".
+priv fn read_limit(folder: str) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let buffer = std.bytes.Bytes.new()
+    read_file("$folder/memory.max", mut buffer)?
+    number_after(buffer, "")
+}
+
+priv fn read_cgroup(folder: str, most: u64) -> Pool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let total = std.num.min(read_limit(folder)? ?? most, most)
+    let buffer = std.bytes.Bytes.new()
+    read_file("$folder/memory.current", mut buffer)?
+    let .Some(used) = number_after(buffer, "") else { fail unreadable("$folder/memory.current") }
+    read_file("$folder/memory.stat", mut buffer)?
+    // The kernel takes these back when something else needs the memory.
+    for name in ["active_file", "inactive_file", "slab_reclaimable"] {
+        used = used.saturating_sub(number_after(buffer, "$name ") ?? 0)
+    }
+    Pool { used, total }
+}
+
+priv fn read_stat(pid: u32, mut buffer: std.bytes.Bytes) -> Option<ProcessStat> needs { std.sys.Fs } {
+    read_file("/proc/$pid/stat", mut buffer) catch { std.sys.IoError { .. } => return .None }
+    parse_stat(buffer)
+}
+
+priv fn parse_stat(text: [u8]) -> Option<ProcessStat> {
+    // The second field is the name in brackets, and a name can hold anything, so count from the last bracket.
+    let close = text.len()
+    while close > 0 && text[close - 1] != ')' { close -= 1 }
+    let at = close + 1
+    if close == 0 || at >= text.len() { return .None }
+    let state = text[at]
+    at += 1
+    let parent = next_number(text, mut at)?
+    // From the parent, field 4, to the start time, field 22.
+    for _ in 0..17 {
+        at = std.bytes.find_byte(text, std.num.min(at + 1, text.len()), text.len(), ' ')
+    }
+    .Some(ProcessStat { state, parent: parent.to_u32(), started: next_number(text, mut at)? })
+}
+
+priv fn all_pids() -> Vec<u32> needs { std.sys.Fs } {
+    let found: Vec<u32> = []
+    for entry in std.sys.Fs.list("/proc") ?? [] {
+        let pid = std.num.parse_u32(entry.name) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
+        found.push(pid)
+    }
+    found
+}
+
+priv fn children_by_parent() -> Map<u32, Vec<u32>> needs { std.sys.Fs } {
+    let children: Map<u32, Vec<u32>> = Map.new()
+    let buffer = std.bytes.Bytes.new()
+    for pid in all_pids() {
+        let .Some(stat) = read_stat(pid, mut buffer) else { continue }
+        children.push_entry(stat.parent, pid)
+    }
+    children
+}
+
+priv fn processes_under(children: Map<u32, Vec<u32>>, pid: u32) -> Vec<u32> {
+    let found: Vec<u32> = []
+    let parent = pid
+    let next: u64 = 0
+    loop {
+        if children.get_view(parent) is .Some(direct) {
+            for child in direct.view_of() {
+                // Pids get reused while we read, which can make a process look like its own ancestor.
+                if child != pid { found.push(child) }
+            }
+        }
+        if next == found.len() { break found }
+        parent = found[next]
+        next += 1
+        continue
+    }
+}
+
+priv fn own_memory(pid: u32, mut buffer: std.bytes.Bytes) -> u64 needs { std.sys.Fs } {
+    read_file("/proc/$pid/status", mut buffer) catch { std.sys.IoError { .. } => return 0 }
+    ((number_after(buffer, "RssAnon:") ?? 0) + (number_after(buffer, "RssShmem:") ?? 0)) * 1024
+}
+
+/// What to put in front of a program to move it out of the caller's systemd unit, because stopping that unit kills
+/// everything in it.
+priv fn own_scope() -> Vec<str> needs { std.sys.Process } {
+    // When the kernel kills one process for memory, a scope stops all the others too unless told not to. Newer versions
+    // also replace every $ in the arguments. Older ones do neither, and don't know the options.
+    let newer: Vec<str> = ["--property=OOMPolicy=continue", "--expand-environment=no"]
+    let older: Vec<str> = []
+    for options in [newer, older] {
+        let scope: Vec<str> = ["systemd-run", "--user", "--scope", "--quiet", "--collect"]
+        scope.append_cloned(options)
+        scope.push("--")
+        if runs_programs(scope) { return scope }
+    }
+    []
+}
+
+/// Containers can have a systemd-run that fails, hangs or does nothing, so have it run something and look.
+priv fn runs_programs(scope: Vec<str>) -> bool needs { std.sys.Process } {
+    let command = std.sys.argv_command(scope)
+    std.sys.arg(mut command, "echo")
+    std.sys.arg(mut command, "ready")
+    std.sys.timeout(mut command, SYSTEMD_TIMEOUT_NS)
+    command.stdout = .Capture
+    let output = std.sys.Process.run_status(command) catch { std.sys.IoError { .. } => return false }
+    output.stdout == "ready\n"
+}
+
+priv fn files_passed_on() -> Vec<i32> needs { std.sys.Fs, LinuxSys } fails { std.sys.IoError } {
+    let found: Vec<i32> = []
+    for entry in std.sys.Fs.list("/proc/self/fd")? {
+        let fd = std.num.parse_i32(entry.name) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
+        if fd > 2 && LinuxSys.fcntl(fd, F_GETFD, 0) == 0 { found.push(fd) }
+    }
+    found
+}
+
+priv fn set_file_flags(files: Vec<i32>, flags: i32) needs { LinuxSys } {
+    for fd in files { let _ = LinuxSys.fcntl(fd, F_SETFD, flags) }
+}

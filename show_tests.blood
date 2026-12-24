@@ -1,0 +1,49 @@
+namespace chonk
+
+priv fn shown(id: u64, command: str, phase: Option<Phase>, expected: Option<u64>, waiting_for: Option<Hold>) -> Line {
+    let progress: Option<Progress> = .None
+    if phase is .Some(p) {
+        progress = .Some(Progress {
+            keeper: Process { pid: 1, birth: 1 }, main: .None, phase: p.clone(), reaps: 0, reaped_at: 0,
+        })
+    }
+    Line {
+        order: Order {
+            id, submitted: 10 * HOUR,
+            wanted: Wanted {
+                ticket: "", queue: "heavy", command: [command.clone()], dir: "/", protected: false, alone: false,
+                memory: .None,
+            },
+        },
+        progress, used: 1536 << 20, expected, waiting_for,
+    }
+}
+
+test "status shows how each job is doing, and what needs attention" {
+    let now = 13 * HOUR + 5 * MINUTE
+    let passed = Phase.Done { started: .Some(11 * HOUR), at: 11 * HOUR + 90 * SECOND, end: .Exited { code: 0 } }
+    let failed = Phase.Done { started: .Some(HOUR), at: HOUR + 1, end: .Exited { code: 2 } }
+    let overview = Overview {
+        jobs: [
+            shown(8, "true", .Some(passed), .None, .None),
+            shown(9, "false", .Some(failed), .None, .None),
+            shown(10, "two\nlines", .Some(.Running { since: 13 * HOUR }), .Some(5), .None),
+            shown(11, "build", .Some(.Waiting), .Some(300 << 20), .Some(.MemoryHigh)),
+            shown(12, "new", .None, .None, .None),
+        ],
+        memory: Pool { used: 3 << 30, total: 4 << 30 }, cpu: 12, paused: true, problem: .Some("oh no"),
+    }
+    let want = """
+        JOB  QUEUE  STATE       TIME   MEMORY  COMMAND
+        8    heavy  ok          1m30s          true
+        9    heavy  failed (2)  1s             false
+        10   heavy  running     5m0s   1.5G    two lines
+        11   heavy  waiting     3h5m   ~300M   build  (memory is too full)
+        12   heavy  starting    3h5m           new
+
+        Memory 3.0G of 4.0G (75%), CPU 12%
+        Paused: nothing new starts until `chonk resume`
+        Problem: oh no
+        """
+    assert status_text(overview, now) == "$want\n"
+}

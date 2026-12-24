@@ -1,0 +1,147 @@
+namespace chonk
+
+pub enum ClientError { Refused { why: str }, NoDaemon { why: str } }
+
+const REPLY_PATIENCE_NS: u64 = 5000000000
+const TRY_AGAIN_MS: i64 = 50
+/// Long, because the machine may be overloaded when someone reaches for chonk.
+const DAEMON_PATIENCE_NS: u64 = 30000000000
+/// How long a new daemon gets before another one is started. Only one of them ever runs.
+const LAUNCH_EVERY_NS: u64 = 5000000000
+/// Linux allows 107 bytes, and `listen_with_mode` first makes the socket under a name that's 7 bytes longer.
+const LONGEST_SOCKET_PATH: u64 = 100
+const FOLLOW_EVERY_MS: i64 = 100
+const ASK_WHY_EVERY_NS: u64 = 2000000000
+
+pub fn ask(home: Home, request: Request) -> Response
+    needs {
+        Machine, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll
+    } fails { ClientError }
+{
+    let socket = home.file("socket")
+    if socket.len() > LONGEST_SOCKET_PATH {
+        fail .Refused { why: "$socket is too long for a socket, so set XDG_STATE_HOME to a shorter folder" }
+    }
+    let message = std.json.encode(Envelope { version: VERSION, request: request.clone() })
+    let deadline = std.sys.Clock.now() + DAEMON_PATIENCE_NS
+    let launched_at: Option<u64> = .None
+    let last = "it didn't answer"
+    while std.sys.Clock.now() < deadline {
+        let answer = exchange(home, message) catch { std.sys.IoError { .. } => .None }
+        match answer {
+            .Some(.Refused { why }) => fail .Refused { why: why.clone() },
+            .Some(.Outdated) => launched_at = .None,
+            .Some(response) => return response.clone(),
+            .None => {}
+        }
+        let now = std.sys.Clock.now()
+        if launched_at.is_none() || now >= (launched_at ?? now) + LAUNCH_EVERY_NS {
+            // It would be part of the job, and get stopped with it.
+            if in_job() { fail .NoDaemon { why: "the chonk daemon isn't running, and a job can't start it" } }
+            launch_daemon(home) catch { std.sys.IoError { path, kind } => last = "$path: $kind" }
+            launched_at = .Some(std.sys.Clock.now())
+        }
+        std.sys.Clock.sleep(std.time.millis(TRY_AGAIN_MS))
+    }
+    let log = home.file("daemon.log")
+    fail .NoDaemon { why: "can't reach the chonk daemon ($last). Its log is in $log" }
+}
+
+pub fn in_job() -> bool needs { std.sys.Env } { std.sys.Env.var("CHONK_JOB").is_some() }
+
+priv fn exchange(home: Home, message: str) -> Option<Response>
+    needs { std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll } fails { std.sys.IoError }
+{
+    let socket = std.sys.Unix.connect(home.file("socket"))?
+    defer std.sys.Net.close_quiet(move socket)
+    send_line(socket, message, REPLY_PATIENCE_NS)?
+    let line = receive_line(socket, REPLY_PATIENCE_NS)?
+    try { .Some(std.json.decode<Response>(line)?) } catch { std.json.Bad { .. } => .Some(.Outdated) }
+}
+
+priv fn launch_daemon(home: Home) needs { Machine, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(home.root)?
+    // Linux adds this to the path of a program that was replaced by an update.
+    let program = std.sys.Process.self_path()?
+    let current = std.text.strip_suffix(program, " (deleted)") catch { NotFound => program }
+    Machine.launch([current, "daemon"], home.file("daemon.log"))?
+}
+
+pub fn follow(home: Home, id: u64) -> u8
+    needs {
+        Machine, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Stdio
+    }
+    fails { ClientError, std.sys.IoError }
+{
+    let folder = home.job(id)
+    let log = open_log(home, id)?
+    defer std.sys.Fs.close_quiet(move log)
+    let shown: u64 = 0
+    let noted: u64 = 0
+    let told: Option<Hold> = .None
+    let asked_at: u64 = 0
+    loop {
+        // Looking at the progress first means that a finished job's log is complete by the time it's read.
+        let progress = load_progress(folder)
+        shown = print_from(log, shown)?
+        let notes = std.sys.Fs.read_text(notes_path(folder)) ?? ""
+        if notes.len() > noted {
+            std.sys.Stdio.write_err_bytes(std.bytes.of_str(notes[noted..]))?
+            noted = notes.len()
+        }
+        if progress.is_none() && !std.sys.Fs.exists(folder)? { fail ClientError.Refused { why: "job $id is gone" } }
+        if progress is .Some(Progress { phase: .Done { end, .. }, .. }) {
+            say_how_it_ended(id, end)
+            return end.exit_code()
+        }
+        let running = if progress is .Some(p) { p.phase is .Running { .. } } else { false }
+        let now = std.sys.Clock.now()
+        // Asking also brings the daemon back if it went away. A running job gets by without it for now, and a daemon
+        // that refuses is a newer one after an update, which takes care of this job just as well.
+        if now >= asked_at + ASK_WHY_EVERY_NS {
+            asked_at = now
+            let why = waiting_for(home, id) catch { e => if running || e is .Refused { .. } { .None } else { fail e } }
+            if why != told && why is .Some(hold) {
+                std.sys.Stdio.eprintln("chonk: job $id is waiting: ${hold.text(wall_ms())}")
+            }
+            told = why
+        }
+        std.sys.Clock.sleep(std.time.millis(FOLLOW_EVERY_MS))
+    }
+}
+
+priv fn waiting_for(home: Home, id: u64) -> Option<Hold>
+    needs {
+        Machine, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll
+    } fails { ClientError }
+{
+    let .Status(overview) = ask(home, .Status { job: .Some(id) })? else { return .None }
+    if overview.jobs.is_empty() { .None } else { overview.jobs[0].waiting_for }
+}
+
+priv fn say_how_it_ended(id: u64, end: End) needs { std.sys.Stdio } {
+    match end {
+        .Exited { .. } => {}
+        .Killed { signal } => std.sys.Stdio.eprintln("chonk: job $id was killed by signal $signal"),
+        .Cancelled => std.sys.Stdio.eprintln("chonk: job $id was cancelled"),
+        .Interrupted => std.sys.Stdio.eprintln("chonk: job $id was interrupted, run it again if you still need the result"),
+        .NotStarted { why } => std.sys.Stdio.eprintln("chonk: $why"),
+    }
+}
+
+pub fn open_log(home: Home, id: u64) -> std.os.Fd needs { std.sys.Fs } fails { ClientError } {
+    std.sys.Fs.open(log_path(home.job(id)), .Read) catch {
+        std.sys.IoError { .. } => fail ClientError.Refused { why: "there's no job $id" }
+    }
+}
+
+pub fn print_from(log: std.os.Fd, start: u64) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let at = start
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let read = std.sys.Fs.read_at(log, at, 65536, mut chunk)?
+        if read == 0 { return at }
+        std.sys.Stdio.write_out(chunk)?
+        at += read
+    }
+}
