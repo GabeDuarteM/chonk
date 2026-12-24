@@ -112,6 +112,20 @@ describe('when something dies', { concurrency: true }, () => {
     assert.equal(await run.done, 75)
   })
 
+  sandboxTest('a running job shows its output and ends while the daemon is stuck', async (box) => {
+    const go = join(box.root, 'go')
+    const run = await box.start(...untilFile(go, 3))
+    await until('it started', () => run.stdout().includes('started'))
+    process.kill(box.daemonPid(), 'SIGSTOP')
+    // Long enough for the caller to have asked the stuck daemon.
+    await sleep(3000)
+    writeFileSync(go, '')
+    const code = await run.done
+    process.kill(box.daemonPid(), 'SIGCONT')
+    assert.equal(code, 3)
+    assert.equal(run.stdout(), 'started\nended\n')
+  })
+
   sandboxTest('a daemon that takes too long to answer does not run a job twice', async (box) => {
     box.chonk('status')
     const daemon = box.daemonPid()
@@ -120,7 +134,9 @@ describe('when something dies', { concurrency: true }, () => {
     // Longer than a caller waits before it asks again.
     await sleep(6000)
     process.kill(daemon, 'SIGCONT')
-    assert.equal(await (await run).done, 0)
+    const { done, stderr } = await run
+    assert.equal(await done, 0)
+    assert.match(stderr(), /slow to answer/)
     assert.equal(box.status().jobs.length, 1)
   })
 })

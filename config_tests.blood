@@ -17,6 +17,8 @@ priv fn settings(config: Config) -> Vec<str> {
         "reap.backoff_max=${reap.backoff_max}",
         "reap.protect_after=${reap.protect_after}",
         "start.warmup=${start.warmup}",
+        "start.assume=${start.assume}",
+        "start.save_room_after=${start.save_room_after}",
         "start.overtake_for=${start.overtake_for}",
         "keep=$keep",
     ]
@@ -56,6 +58,8 @@ test "the defaults are the ones we document" {
         protect_after = 3
         [start]
         warmup = "1m"
+        assume = "2G"
+        save_room_after = "3m"
         overtake_for = "10m"
         [queues.heavy]
         priority = 0
@@ -87,6 +91,8 @@ test "a file changes only what it names" {
         ("[reap]\nbackoff_max = \"2d\"", "reap.backoff_max=172800000"),
         ("[reap]\nprotect_after = 0", "reap.protect_after=0"),
         ("[start]\nwarmup = \"5s\"", "start.warmup=5000"),
+        ("[start]\nassume = \"512M\"", "start.assume=536870912"),
+        ("[start]\nsave_room_after = \"30s\"", "start.save_room_after=30000"),
         ("[start]\novertake_for = \"1h\"", "start.overtake_for=3600000"),
         ("[queues.light]\nmax_jobs = 2", "light.max_jobs=${Option.Some(2u64)}"),
         ("[queues.light]\nskip_line_under = \"512M\"", "light.skip_line_under=${Option.Some(536870912u64)}"),

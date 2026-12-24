@@ -11,7 +11,7 @@ pub enum Command {
         protected: bool
         @cli.Command(help: "Run it with nothing else from the queues, for benchmarks")
         alone: bool
-        @cli.Command(value_name: "SIZE", help: "Memory it needs, like 4G. Without this, chonk goes by its last run")
+        @cli.Command(value_name: "SIZE", help: "Memory it needs, like 4G. Without this, chonk goes by its last run, or 2G for a new command")
         memory: Option<str>
         @cli.Command(positional: true, value_name: "COMMAND", help: "The command, after --")
         command: Vec<str>

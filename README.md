@@ -9,7 +9,7 @@ It's made for machines where several coding agents, or people, start builds and 
 ```console
 $ chonk run -- bun run check
 chonk: this is job 12. If you lose it, `chonk wait 12` picks it up again
-chonk: job 12 is waiting: not enough free memory for this job yet
+chonk: job 12 is waiting: memory is too full
 ...
 $ echo $?
 0
@@ -51,7 +51,7 @@ There's nothing to set up. The first command starts a small daemon in the backgr
 | `-q light` | Uses another queue. The default is `heavy` |
 | `--protected` | Never stops the job to free memory. Use it for work that can't be cut off and run again, such as a database migration |
 | `--alone` | Runs the job with nothing else from the queues, for benchmarks |
-| `--memory 4G` | Says how much memory the job needs. Without it, chonk uses what the same command needed last time |
+| `--memory 4G` | Says how much memory the job needs. Without it, chonk uses what the same command needed last time, or 2 GB for a command it has never seen |
 
 A single argument with spaces in it runs in a shell, so `chonk run -- 'make && make test'` works.
 
@@ -65,11 +65,13 @@ Run builds, type checks and test suites through `chonk run -- COMMAND`, and quic
 
 ## How it decides
 
-**Starting.** A job starts when memory use is below 70% and the memory that the job needs fits below 85%. chonk goes by what the command needed last time. When it has never seen the command, it starts the job and then waits a minute to see how much it grows. A CPU that's over 90% busy holds new jobs too. When none of your jobs are running, the first one in line starts as long as memory is below 85%.
+**Starting.** A job starts when memory use is below 70% and the memory that the job needs fits below 85%. chonk goes by what the command needed last time. A command it has never seen counts as 2 GB for its first minute (at most 15% of the memory, which is less on a small machine), and after that as what it really uses. Heavy commands like that also wait for each other's first minute, because some turn out much bigger. A CPU that's over 90% busy holds new jobs too. When none of your jobs are running, the first one in line starts as long as memory is below 85%.
 
-**Light jobs.** Jobs in the `light` queue start right away, unless memory is at 85% or the queue already runs 8 jobs. A command that needed 2 GB or more last time waits in line like a heavy one.
+**Light jobs.** Jobs in the `light` queue skip the line. They start as soon as they fit below 85%, no matter how busy the CPU is, and up to 8 run at once. A command that needed 2 GB or more last time waits in line like a heavy one.
 
-**Running alone.** An `--alone` job waits until no other job runs. Other jobs can still start in the meantime, but once it has waited 10 minutes, it holds back the ones behind it. While one is in line, jobs that have waited over 10 minutes go first, in the order they came, so `--alone` jobs can't keep the others waiting forever.
+**Waiting too long.** Light jobs could keep taking the memory that another job is waiting for. Once a job has waited 3 minutes and only light ones are in its way, chonk saves room for it, and later light jobs only start if there's enough for both. Jobs that have waited 10 minutes go first, in the order they came, and one that still needs memory by then holds back the heavy ones behind it. It also keeps a place in its queue, so later jobs from there only start if there's another one. It no longer waits for light jobs that have run for 10 minutes themselves, since those may never end. If nothing but those is running, it starts as long as memory is below 85%, even if it doesn't fit. A busy CPU doesn't hold it back either when only light jobs are running.
+
+**Running alone.** An `--alone` job waits until no other job runs. Other jobs can still start in the meantime, but once it has waited 10 minutes, it holds back the ones behind it.
 
 **Stopping.** When memory stays over 85% for a minute, or over 90% for 10 seconds, chonk stops the job that started last and puts it back in the queue. The job gets 15 seconds to clean up. Anything it moved to a session of its own (with `setsid`, for example) is left alone until the rest of the job is gone, then gets 5 seconds to finish by itself before chonk stops it too. That way a script's helper can still remove a container. The job runs again from the start after a minute, and that wait doubles each time. After being stopped three times, a job is protected. chonk never stops the oldest job, so at least one always gets to finish.
 
@@ -113,7 +115,9 @@ backoff_max = "1h"
 protect_after = 3         # a job stopped this often is protected
 
 [start]
-warmup = "1m"             # how long to watch a command chonk hasn't seen before
+warmup = "1m"             # how long to watch a command chonk hasn't seen before...
+assume = "2G"             # ...and the memory it counts as until then, at most 15% of all of it
+save_room_after = "3m"    # how long a job waits before later light jobs have to leave it room
 overtake_for = "10m"      # how long others can pass a job before it gets its turn
 
 [queues.heavy]
@@ -135,7 +139,7 @@ Any `[queues.NAME]` section adds a queue. All of its settings are optional:
 | `max_memory` | The most memory that its jobs use together, like `"8G"` |
 | `protected` | Never stops its jobs to free memory |
 | `background` | For things that run until you stop them, such as dev servers. `--alone` doesn't wait for them. They're protected too, unless you set `protected = false` |
-| `skip_line_under` | Jobs that need less memory than this start right away |
+| `skip_line_under` | Jobs that need less memory than this skip the line, and so do commands chonk has never seen. The others wait as if `priority` were 0 |
 
 ### Keep some memory for yourself
 

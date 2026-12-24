@@ -60,10 +60,10 @@ priv fn Dashboard.refresh(mut d: Dashboard, home: Home)
         Machine, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.os.Libc, std.sys.Poll
     } fails { ClientError }
 {
-    // Asking a stuck daemon also starts another one, which ends right away.
+    // Daemons that `ask_within` started while another one was faster.
     while Machine.collect_child().is_some() {}
     let answer = ask_within(home, .Snapshot, REFRESH_PATIENCE_NS) catch {
-        ClientError.NoDaemon { .. } => {
+        ClientError.NoDaemon { .. } | DaemonBusy {} => {
             d.trouble = .Some("chonk's daemon doesn't answer, so this may be old")
             return
         }

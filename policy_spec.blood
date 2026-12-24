@@ -1,0 +1,149 @@
+namespace chonk
+
+/// A job waits in `queue` while two kinds of others keep coming, on a machine with a memory of 1000.
+priv struct Crowd {
+    queue: str
+    needs: u64
+    light: u64
+    heavy: u64
+    /// Whether chonk knows what all of these need.
+    seen: bool
+    /// What everything else uses.
+    rest: u64
+    /// The queue of the rest if it's a job of ours that never ends, so nobody can wait for the machine to be empty.
+    rest_in: Option<str>
+    max_light: Option<u64>
+    cpu: u64
+}
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum Kind { Light, Heavy }
+
+@derive(Copy, Eq, Ord, Hash)
+priv struct Runner { kind: Kind, age: u64 }
+
+@derive(Eq, Ord, Hash)
+priv struct Minute { waited: u64, started: bool, running: Vec<Runner>, line: Vec<Kind> }
+
+@derive(Copy)
+priv struct Arrive { light: u64, heavy: u64 }
+
+const MOST_IN_LINE: u64 = 2
+const RUNS_FOR: u64 = 2
+
+priv fn Kind.queue(k: Kind) -> str { match k { .Light => "light", .Heavy => "main" } }
+
+priv fn Crowd.size(m: Crowd, kind: Kind) -> u64 { match kind { .Light => m.light, .Heavy => m.heavy } }
+
+priv fn Crowd.expected(m: Crowd, kind: Kind) -> Option<u64> { if m.seen { .Some(m.size(kind)) } else { .None } }
+
+impl verify.Model<Minute, Arrive> for Crowd {
+    fn init(_m: Self, mut out: Vec<Minute>) {
+        out.push(Minute { waited: 0, started: false, running: [], line: [] })
+        for one in [Kind.Light, .Heavy] {
+            for other in [Kind.Light, .Heavy] {
+                let running: Vec<Runner> = [Runner { kind: one, age: 0 }, Runner { kind: other, age: 1 }]
+                out.push(Minute { waited: 0, started: false, running, line: [] })
+            }
+        }
+    }
+
+    fn actions(_m: Self, s: Minute, mut out: Vec<Arrive>) {
+        let room = MOST_IN_LINE - s.line.len()
+        for light in 0..=room {
+            for heavy in 0..=room - light { out.push(Arrive { light, heavy }) }
+        }
+    }
+
+    fn step(m: Self, s: Minute, arrive: Arrive) -> Option<Minute> {
+        if s.started { return .Some(s.clone()) }
+        let config = policy_config()
+        config.start.assume = m.light
+        config.queues.push(Queue { priority: 10, max_jobs: m.max_light, skip_line_under: .Some(400), ..new_queue("light") })
+
+        let needs: Option<u64> = if m.seen { .Some(m.needs) } else { .None }
+        let jobs: Vec<Job> = [Job { expected: needs, submitted: NOW - s.waited * MINUTE, ..queued(1, m.queue) }]
+        if m.rest_in is .Some(queue) { jobs.push(Job { used: m.rest, ..started(9, queue, HOUR) }) }
+        let running = [Runner { age: r.age + 1, ..r } for r in s.running if r.age + 1 < RUNS_FOR]
+        let used_now = m.rest
+        for i in 0..running.len() {
+            let r = running[i]
+            let used = m.size(r.kind)
+            jobs.push(Job { used, expected: m.expected(r.kind), ..started(10 + i, r.kind.queue(), r.age * MINUTE) })
+            used_now += used
+        }
+        let line = s.line.clone()
+        for _ in 0..arrive.light { line.push(.Light) }
+        for _ in 0..arrive.heavy { line.push(.Heavy) }
+        for i in 0..line.len() {
+            jobs.push(Job { expected: m.expected(line[i]), submitted: NOW, ..queued(20 + i, line[i].queue()) })
+        }
+
+        let start = plan(config, jobs, Reading { cpu: m.cpu, ..using(used_now) }, Trend.new(), false, NOW).start
+        let left: Vec<Kind> = []
+        for i in 0..line.len() {
+            if start.contains(20 + i) { running.push(Runner { kind: line[i], age: 0 }) } else { left.push(line[i]) }
+        }
+        running.sort()
+        .Some(Minute {
+            waited: std.num.min(s.waited + 1, config.start.overtake_for / MINUTE),
+            started: start.contains(1),
+            running,
+            line: left,
+        })
+    }
+}
+
+@derive(Copy)
+priv enum Outcome { Started }
+
+impl verify.Temporal<Minute, Arrive, Outcome, u8> for Crowd {
+    fn holds(_m: Self, _p: Outcome, s: Minute) -> bool { s.started }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<Outcome>>, mut _fair: Vec<verify.Fairness<u8>>) {
+        props.push(.Eventually { pred: .Started })
+    }
+}
+
+priv fn always_starts(name: str, crowd: Crowd) needs { std.test.Asserts } {
+    let spec = verify.spec<Crowd, Minute, Arrive>(crowd.clone())
+    let space = spec.explore(.{ name: name.clone() })
+    spec.liveness(space, .{ name: name.clone() })
+}
+
+// The job fits next to the rest, but not next to one of the others as well.
+priv fn tight(queue: str) -> Crowd {
+    Crowd { queue: queue.clone(), needs: 300, light: 150, heavy: 150, seen: true, rest: 500, rest_in: .Some("main"), max_light: .None, cpu: 0 }
+}
+
+test "a heavy job gets its turn, no matter which jobs keep coming" { always_starts("heavy", tight("main")) }
+
+test "a light job gets its turn, no matter which jobs keep coming" { always_starts("light", tight("light")) }
+
+test "a job gets its turn among others that nobody has seen before" {
+    for queue in ["main", "light"] { always_starts("unseen in $queue", Crowd { seen: false, ..tight(queue) }) }
+}
+
+test "a job that never fits gets its turn once the machine is empty" {
+    always_starts("too big", Crowd { needs: 5000, rest_in: .None, ..tight("main") })
+}
+
+test "a job gets its turn when the rest of the machine uses too much for heavy jobs" {
+    always_starts("busy machine", Crowd { needs: 50, light: 50, heavy: 50, rest: 750, rest_in: .None, ..tight("main") })
+}
+
+test "a job gets its turn next to a light one that never ends" {
+    for queue in ["main", "light"] {
+        always_starts("endless light one, $queue", Crowd { needs: 390, rest_in: .Some("light"), ..tight(queue) })
+    }
+}
+
+test "a big job gets its turn in a full queue for light ones" {
+    let full = Crowd { needs: 400, light: 50, heavy: 50, rest: 100, max_light: .Some(2), ..tight("light") }
+    always_starts("full queue", full)
+    always_starts("full queue and little memory", Crowd { needs: 390, heavy: 300, rest: 250, rest_in: .None, ..full })
+}
+
+test "a job gets its turn on a busy CPU" {
+    always_starts("busy CPU", Crowd { cpu: 95, rest: 100, rest_in: .None, ..tight("main") })
+}
