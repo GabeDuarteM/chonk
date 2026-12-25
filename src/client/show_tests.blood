@@ -11,7 +11,7 @@ priv fn shown(id: u64, command: str, phase: Option<Phase>, expected: Option<u64>
         order: Order {
             id, submitted: 10 * HOUR,
             wanted: Wanted {
-                ticket: "", queue: "heavy", command: [command.clone()], dir: "/", protected: false, alone: false,
+                ticket: "", queue: "heavy", command: [command.clone()], dir: "/home/me/äpp", protected: false, alone: false,
                 memory: .None,
             },
         },
@@ -34,16 +34,32 @@ test "status shows how each job is doing, and what needs attention" {
         memory: Pool { used: 3 << 30, total: 4 << 30 }, cpu: 12, paused: true, problem: .Some("oh no"),
     }
     let want = """
-        JOB  QUEUE  STATE       TIME   MEMORY  COMMAND
-        8    heavy  ok          1m30s          true
-        9    heavy  failed (2)  1s             false
-        10   heavy  running     5m0s   1.5G    two lines
-        11   heavy  waiting     3h5m   ~300M   build  (memory is too full)
-        12   heavy  starting    3h5m           new
+        JOB  QUEUE  STATE       TIME   MEMORY  FOLDER  COMMAND
+        10   heavy  running     5m0s   1.5G    ~/äpp   two lines
+        11   heavy  waiting     3h5m   ~300M   ~/äpp   build  (memory is too full)
+        12   heavy  starting    3h5m           ~/äpp   new
+        8    heavy  ok          1m30s          ~/äpp   true
+        9    heavy  failed (2)  1s             ~/äpp   false
 
         Memory 3.0G of 4.0G (75%), CPU 12%
         Paused: nothing new starts until `chonk resume`
         Problem: oh no
         """
-    assert status_text(overview, now) == "$want\n"
+    assert status_text(overview, "/home/me", now) == "$want\n"
+}
+
+test "a long folder and command lose their middle, and `status JOB` shows them whole" {
+    let line = shown(7, "bun test ${std.text.repeat("ä", 60)} the-end", .Some(.Waiting), .None, .Some(.QueueFull))
+    line.order.wanted.dir = "/home/me/.t3/worktrees/hibiki/2d640bc8-fc344c56b7e467c7/backend"
+    let overview = Overview {
+        jobs: [line.clone()], memory: Pool { used: 0, total: 1 << 30 }, cpu: 0, paused: false, problem: .None,
+    }
+    let text = status_text(overview, "/home/me", 13 * HOUR)
+    assert text.contains("  ~/.t3/worktrees/hibiki/...c344c56b7e467c7/backend  bun test ää")
+    assert text.contains("ää the-end  (its queue is full)")
+
+    let whole = job_text(line, 13 * HOUR)
+    assert whole.contains("its queue is full\n")
+    assert whole.contains("  ${line.order.wanted.dir}\n")
+    assert whole.contains("  ${line.order.wanted.command[0]}\n")
 }
