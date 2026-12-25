@@ -15,7 +15,7 @@ for round in 1 2 3; do
   kill -9 $(grep -lszxF "XDG_STATE_HOME=$2/state" /proc/[0-9]*/environ | cut -d/ -f3)
   sleep 0.1
 done
-chmod -R u+w "$2"
+chmod -R u+rwX "$2"
 rm -rf "$2"
 "#
 
