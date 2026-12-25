@@ -155,11 +155,11 @@ priv fn environment() -> Vec<str> needs { std.sys.Env, std.sys.Stdio } {
     entries
 }
 
-priv fn run_here(command: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+priv fn run_here(command: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let c = job_command(command)
     c.stdout = .Inherit
     c.stderr = .Inherit
-    let end = try { End.of(std.sys.Process.run_status(c)?.status) } catch { e => not_started(e) }
+    let end = try { End.of(std.sys.Process.run_status(c)?.status) } catch { e => not_started(e, ".") }
     if end is .NotStarted { why } { std.sys.Stdio.eprintln("chonk: $why") }
     end.exit_code()
 }

@@ -21,6 +21,24 @@ test "a command that doesn't exist is named" {
     }
 }
 
+test "a missing command isn't mistaken for a forbidden one when a folder in PATH can't be read" {
+    provide { Real } {
+        let box = Sandbox.new()?
+        std.sys.Fs.make_dir_all(box.file("closed/bin"))?
+        // The job starts in this folder, so an entry like this one counts from there.
+        std.sys.Fs.make_dir_all(box.file("bin"))?
+        box.write("bin/forbidden", "")?
+        let _ = std.sys.Process.run_status(std.sys.argv_command(["chmod", "000", box.file("closed")]))?
+        let path = "PATH=${std.sys.Env.var("PATH") ?? ""}:${box.file("closed/bin")}:bin"
+        box.env = [if e.starts_with("PATH=") { path.clone() } else { e.clone() } for e in box.env]
+        for (command, reason) in [("no-such-command", "it doesn't exist"), ("forbidden", "it isn't allowed to run")] {
+            let run = box.start_in(box.root, ["--", command.clone()])?
+            assert run.wait() == 127
+            assert box.read(run.err).contains("can't start $command: $reason")
+        }
+    }
+}
+
 test "chonk refuses what it can't do, and makes no job" {
     provide { Real } {
         let box = Sandbox.new()?

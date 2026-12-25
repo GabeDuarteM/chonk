@@ -13,7 +13,8 @@ pub const SIGKILL: i32 = 9
 const SIGCONT: i32 = 18
 
 pub fn keep(folder: str, grace: u64)
-    needs { Machine, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError }
+    needs { Machine, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError }
 {
     let me = std.sys.Process.pid()
     Machine.stay_in_memory()
@@ -44,7 +45,7 @@ pub fn keep(folder: str, grace: u64)
         }
         let main = try { start(folder, order)? } catch {
             e => {
-                progress.enter(folder, .Done { started: .None, at: wall_ms(), end: not_started(e) })?
+                progress.enter(folder, .Done { started: .None, at: wall_ms(), end: not_started(e, order.wanted.dir) })?
                 return
             }
         }
@@ -232,11 +233,19 @@ priv fn ask_to_stop(pids: Vec<u32>) needs { Machine } {
     }
 }
 
-pub fn not_started(error: std.sys.IoError) -> End {
+/// `dir` is the folder the command was started in.
+pub fn not_started(error: std.sys.IoError, dir: str) -> End needs { std.sys.Fs, std.sys.Env } {
     let reason = match error.kind {
         .NotFound => "it doesn't exist",
-        .Denied => "it isn't allowed to run",
+        // A missing command gives this too when one of the folders in PATH can't be read.
+        .Denied => if error.path.contains("/") || is_in_path(error.path, dir) { "it isn't allowed to run" } else { "it doesn't exist" },
         _ => "${error.kind}",
     }
     .NotStarted { why: "can't start ${error.path}: $reason" }
+}
+
+priv fn is_in_path(command: str, dir: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    (std.sys.Env.var("PATH") ?? "").split(":").any { folder =>
+        std.sys.Fs.exists(std.path.join(std.path.join(dir, folder), command)) ?? false
+    }
 }
