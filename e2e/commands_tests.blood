@@ -54,6 +54,23 @@ test "status shows the jobs that finished last, even one that started long ago" 
     }
 }
 
+test "status shows one job by its number, also after it's done" {
+    provide { Real } {
+        let box = Sandbox.new()?
+        let running = box.start_running(box.until_file("go", 0))?
+        let shown = box.chonk(["status", "${running.job}"])?
+        assert code(shown) == 0
+        assert shown.stdout.contains("running\n") && shown.stdout.contains(box.file("go"))
+        for _ in 0..11 { let _ = box.chonk(["run", "-q", "light", "--", "true"])? }
+        box.write("go", "")?
+        assert running.wait() == 0
+        let first_light = running.job + 1
+        assert !box.shown()?.contains(first_light)
+        assert box.chonk(["status", "$first_light"])?.stdout.contains("ok\n")
+        assert code(box.chonk(["status", "999"])?) == 125
+    }
+}
+
 test "nothing starts while chonk is paused" {
     provide { Real } {
         let box = Sandbox.new()?

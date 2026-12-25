@@ -2,19 +2,29 @@ namespace chonk
 
 priv const MIB: u64 = 1 << 20
 
-pub fn show(overview: Overview, json: bool) needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+priv const FOLDER_WIDTH: u64 = 50
+priv const COMMAND_WIDTH: u64 = 80
+
+pub fn show(overview: Overview, job: Option<u64>, json: bool)
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { ClientError, std.sys.IoError }
+{
+    if job is .Some(id) && overview.jobs.is_empty() { fail ClientError.Refused { why: "there's no job $id" } }
     if json {
         std.sys.Stdio.write_out(std.json.encode(overview))?
         std.sys.Stdio.write_out("\n")?
         return
     }
-    std.sys.Stdio.write_out(status_text(overview, wall_ms()))?
+    let user_home = std.sys.Env.var_non_empty("HOME") ?? "/"
+    let text = if job.is_some() { job_text(overview.jobs[0], wall_ms()) } else { status_text(overview, user_home, wall_ms()) }
+    std.sys.Stdio.write_out(text)?
 }
 
-pub fn status_text(overview: Overview, now: u64) -> str {
-    let rows: Vec<Vec<str>> = [["JOB", "QUEUE", "STATE", "TIME", "MEMORY", "COMMAND"]]
-    for line in overview.jobs { rows.push(row(line, now)) }
-    let text = if overview.jobs.is_empty() { "No jobs yet.\n" } else { columns(rows) }
+pub fn status_text(overview: Overview, user_home: str, now: u64) -> str {
+    let lines = overview.jobs.clone()
+    sort_lines(mut lines)
+    let rows: Vec<Vec<str>> = [["JOB", "QUEUE", "STATE", "TIME", "MEMORY", "FOLDER", "COMMAND"]]
+    for line in lines { rows.push(row(line, user_home, now)) }
+    let text = if lines.is_empty() { "No jobs yet.\n" } else { columns(rows) }
     let used = size_text(overview.memory.used)
     let total = size_text(overview.memory.total)
     text.push("\nMemory $used of $total (${overview.memory.percent()}%), CPU ${overview.cpu}%\n")
@@ -23,24 +33,58 @@ pub fn status_text(overview: Overview, now: u64) -> str {
     text
 }
 
-priv fn row(line: Line, now: u64) -> Vec<str> {
-    let phase = line.phase()
-    let state = match phase {
+pub fn job_text(line: Line, now: u64) -> str {
+    let wanted = line.order.wanted
+    let rows: Vec<Vec<str>> = [["Job", "${line.order.id}"], ["State", line.state()]]
+    if line.waiting_for is .Some(why) { rows.push(["Why", why.text(now)]) }
+    if line.phase() is .Done { end: .NotStarted { why }, .. } { rows.push(["Why", why.clone()]) }
+    let queue = wanted.queue.clone()
+    if wanted.alone { queue.push(", alone") }
+    if wanted.protected { queue.push(", protected") }
+    rows.push(["Queue", queue])
+    rows.push(["Time", span_text(line.took(now))])
+    if line.phase() is .Done { at, .. } { rows.push(["Finished", "${span_text(now.saturating_sub(at))} ago"]) }
+    let memory = line.memory()
+    if memory != "" { rows.push(["Memory", memory]) }
+    if line.progress is .Some(p) && p.reaps > 0 { rows.push(["Stopped", "${p.reaps}x to free memory"]) }
+    rows.push(["Folder", wanted.dir.clone()])
+    rows.push(["Command", std.text.join(wanted.command, " ")])
+    columns(rows)
+}
+
+priv fn row(line: Line, user_home: str, now: u64) -> Vec<str> {
+    let wanted = line.order.wanted
+    let folder = wanted.dir.clone()
+    if folder == user_home || folder.starts_with("$user_home/") { folder = "~${folder[user_home.len()..]}" }
+    let command = shorten(std.text.join(wanted.command, " "), COMMAND_WIDTH)
+    if line.waiting_for is .Some(why) { command.push("  (${why.text(now)})") }
+    [
+        "${line.order.id}", wanted.queue.clone(), line.state(), span_text(line.took(now)), line.memory(),
+        shorten(folder, FOLDER_WIDTH), command,
+    ]
+}
+
+priv fn Line.state(line: Line) -> str {
+    match line.phase() {
         .Waiting => if line.progress.is_none() { "starting" } else { "waiting" },
         .Running { .. } => "running",
         .Stopping => "stopping",
         .Done { end, .. } => end_text(end),
     }
-    let memory = if phase is .Running { .. } {
-        size_text(line.used)
-    } else if line.expected is .Some(e) {
-        "~${size_text(e)}"
-    } else {
-        ""
-    }
-    let command = std.text.join(line.order.wanted.command, " ").replace("\n", " ")
-    if line.waiting_for is .Some(why) { command.push("  (${why.text(now)})") }
-    ["${line.order.id}", line.order.wanted.queue.clone(), state.clone(), span_text(line.took(now)), memory, command]
+}
+
+priv fn Line.memory(line: Line) -> str {
+    if line.phase() is .Running { .. } { return size_text(line.used) }
+    if line.expected is .Some(e) { "~${size_text(e)}" } else { "" }
+}
+
+/// Cuts out the middle, since a folder's start and a command's end often say the most.
+priv fn shorten(whole: str, most: u64) -> str {
+    let text = whole.replace("\n", " ")
+    if text.len() <= most { return text }
+    let kept = (most - 3) / 2
+    let start = text[0..text.floor_char_boundary(kept)]
+    "$start...${text[text.floor_char_boundary(text.len() - kept)..]}"
 }
 
 pub fn Line.phase(line: Line) -> Phase { if line.progress is .Some(p) { p.phase.clone() } else { .Waiting } }
@@ -67,14 +111,14 @@ pub fn end_text(end: End) -> str {
 priv fn columns(rows: Vec<Vec<str>>) -> str {
     let widths: Vec<u64> = [0 for _ in rows[0]]
     for r in rows {
-        for i in 0..r.len() { widths[i] = std.num.max(widths[i], r[i].len()) }
+        for i in 0..r.len() { widths[i] = std.num.max(widths[i], std.text.str_width(r[i])) }
     }
     let text = ""
     for r in rows {
         for i in 0..r.len() {
             text.push(r[i])
             if i + 1 < r.len() {
-                for _ in r[i].len()..widths[i] + 2 { text.push(" ") }
+                for _ in std.text.str_width(r[i])..widths[i] + 2 { text.push(" ") }
             }
         }
         text.push("\n")

@@ -16,10 +16,12 @@ pub enum Command {
         @cli.Command(positional: true, value_name: "COMMAND", help: "The command, after --")
         command: Vec<str>
     }
-    @cli.Command(help: "Show what's running, what's waiting and why")
+    @cli.Command(help: "Show what's running, what's waiting and why, and the jobs that finished last")
     Status {
         @cli.Command(help: "Print it as JSON")
         json: bool
+        @cli.Command(positional: true, value_name: "JOB", help: "Show only this job, with its whole folder and command")
+        job: Option<u64>
     }
     @cli.Command(help: "Watch the machine and the jobs live")
     Top
@@ -101,8 +103,8 @@ priv fn obey(move command: Command) -> u8
         .Run { queue, protected, alone, memory, command: words } => {
             return run(home, queue, protected, alone, memory, words)?
         }
-        .Status { json } => {
-            if ask(home, .Status { job: .None })? is .Status(overview) { show(overview, json)? }
+        .Status { json, job } => {
+            if ask(home, .Status { job })? is .Status(overview) { show(overview, job, json)? }
         }
         .Top => top(home)?,
         .Logs { job } => {

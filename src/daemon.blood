@@ -518,13 +518,13 @@ priv fn Daemon.overview(d: Daemon, only: Option<u64>) -> Overview
 {
     let now = wall_ms()
     let lines: Vec<Line> = []
-    if only.is_none() {
-        for id in d.finished {
-            let folder = d.home.job(id)
-            if load_order(folder) is .Some(order) {
-                let progress = load_progress(folder)
-                lines.push(Line { order, progress, used: 0, expected: .None, waiting_for: .None })
-            }
+    let finished = d.finished.clone()
+    if only is .Some(id) { finished = if d.jobs.any({ j => j.order.id == id }) { [] } else { [id] } }
+    for id in finished {
+        let folder = d.home.job(id)
+        if load_order(folder) is .Some(order) {
+            let progress = load_progress(folder)
+            lines.push(Line { order, progress, used: 0, expected: .None, waiting_for: .None })
         }
     }
     for j in d.jobs {

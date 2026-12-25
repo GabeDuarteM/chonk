@@ -38,7 +38,8 @@ There's nothing to set up. The first command starts a small daemon in the backgr
 | Command | What it does |
 | --- | --- |
 | `chonk run -- COMMAND` | Waits for room, runs the command, shows its output and ends with its exit code |
-| `chonk status` | Shows what's running, what's waiting and why. `--json` prints it for scripts |
+| `chonk status` | Shows what's running, what's waiting and why, and the jobs that finished last. `--json` prints it for scripts |
+| `chonk status 12` | Shows only that job, with its whole folder and command |
 | `chonk top` | Shows the machine and the jobs live in the terminal: memory, CPU, queues, why jobs wait, and the output of the job you select |
 | `chonk wait 12` | Shows job 12's output until it's done and ends with its exit code |
 | `chonk logs 12` | Prints job 12's output so far |
