@@ -1,6 +1,4 @@
-# BLOOD_QUERY_V2_COLD keeps a rebuild from reusing old code (https://github.com/anomalyco/blood/issues/2519).
 # BLOOD_CPU=generic keeps the program working on older processors.
-export BLOOD_QUERY_V2_COLD = 1
 export BLOOD_CPU = generic
 
 # Blood finds musl on Debian and Ubuntu, but not where Arch puts it.
